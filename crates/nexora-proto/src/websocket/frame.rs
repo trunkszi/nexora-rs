@@ -3,8 +3,16 @@
 use uarch::prelude::*;
 
 use crate::{Bytes, BytesMut, ProtoError, Result};
+mod partial;
 mod word;
+use partial::PartialText;
 use word::WebSocketHeader;
+
+/// Consecutive empty continuation frames accepted inside one message.
+///
+/// Empty fragments never grow the message, so its size limit cannot stop a peer
+/// that keeps one open indefinitely.
+const MAX_EMPTY_CONTINUATIONS: usize = 64;
 
 /// Endpoint role determines which direction requires masking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,14 +184,16 @@ struct MessageState {
 struct Fragment {
     state: MessageState,
     data: Vec<u8>,
+    empty_run: usize,
 }
 
 /// Stateful, incremental Sans-IO WebSocket encoder and decoder.
 ///
 /// Incoming protocol errors permanently stop decoding but permit one error
-/// close to be sent. A received close can still be acknowledged once. Data
-/// messages are forbidden after either side begins closing; control messages
-/// never contribute to message-size limits.
+/// close to be sent. A received close can still be acknowledged once. Sending
+/// data is forbidden after either side begins closing, but data the peer sent
+/// before it saw a local close is still delivered until its own close arrives.
+/// Control messages never contribute to message-size limits.
 pub struct WebSocketCodec {
     role: WebSocketRole,
     config: WebSocketConfig,
@@ -192,6 +202,7 @@ pub struct WebSocketCodec {
     close_sent: bool,
     close_received: bool,
     failed: bool,
+    partial: Option<PartialText>,
 }
 
 impl WebSocketCodec {
@@ -211,6 +222,7 @@ impl WebSocketCodec {
             close_sent: false,
             close_received: false,
             failed: false,
+            partial: None,
         }
     }
 
@@ -375,6 +387,8 @@ impl WebSocketCodec {
     /// Returns `None` for incomplete input, retaining any assembled fragments.
     /// Partial frames remain in `src`. Complete control frames are delivered
     /// immediately, including while a text or binary message is fragmented.
+    /// Invalid UTF-8 is reported as soon as the offending octet arrives, even
+    /// inside a partial frame, so retain `src` and only append to it.
     /// Incoming validation errors fail the codec permanently.
     ///
     /// # Errors
@@ -419,9 +433,6 @@ impl WebSocketCodec {
             let Some((frame, consumed)) = self.read_frame(src.as_slice())? else {
                 return Ok(None);
             };
-            if self.close_sent && !frame.opcode.is_control() {
-                return Err(protocol("data frame received after closing"));
-            }
             let message = match frame.opcode {
                 WebSocketOpcode::Ping => Some(WebSocketMessage::Ping(frame.payload)),
                 WebSocketOpcode::Pong => Some(WebSocketMessage::Pong(frame.payload)),
@@ -440,6 +451,7 @@ impl WebSocketCodec {
                         None => Fragment {
                             state,
                             data: Vec::new(),
+                            empty_run: 0,
                         },
                     };
                     next.state = state;
@@ -453,6 +465,14 @@ impl WebSocketCodec {
                             _ => WebSocketMessage::Binary(Bytes::from(next.data)),
                         })
                     } else {
+                        if !frame.payload.is_empty() {
+                            next.empty_run = 0;
+                        } else if frame.opcode == WebSocketOpcode::Continuation {
+                            next.empty_run += 1;
+                            if next.empty_run > MAX_EMPTY_CONTINUATIONS {
+                                return Err(protocol("too many empty continuation frames"));
+                            }
+                        }
                         self.incoming = Some(next);
                         None
                     }
@@ -465,7 +485,31 @@ impl WebSocketCodec {
         }
     }
 
-    fn read_frame(&self, src: &[u8]) -> Result<Option<(WebSocketFrame, usize)>> {
+    /// Validates the payload prefix of an incomplete text frame.
+    ///
+    /// Illegal fragment sequences are left to the complete-frame checks.
+    fn check_partial_text(
+        &mut self,
+        opcode: WebSocketOpcode,
+        payload: &[u8],
+        mask: Option<[u8; 4]>,
+    ) -> Result<()> {
+        let prior = self.incoming.as_ref().map(|fragment| fragment.state);
+        let (tail, tail_len) = match (opcode, prior) {
+            (WebSocketOpcode::Text, None) => ([0; 4], 0),
+            (WebSocketOpcode::Continuation, Some(state))
+                if state.opcode == WebSocketOpcode::Text =>
+            {
+                (state.utf8_tail, state.utf8_len)
+            }
+            _ => return Ok(()),
+        };
+        self.partial
+            .get_or_insert_with(|| PartialText::new(tail, tail_len))
+            .advance(payload, mask)
+    }
+
+    fn read_frame(&mut self, src: &[u8]) -> Result<Option<(WebSocketFrame, usize)>> {
         if src.len() < 2 {
             return Ok(None);
         }
@@ -532,8 +576,10 @@ impl WebSocketCodec {
             .checked_add(len)
             .ok_or_else(|| protocol("frame length overflow"))?;
         if src.len() < consumed {
+            self.check_partial_text(opcode, &src[header_len..], masked.then_some(mask))?;
             return Ok(None);
         }
+        self.partial = None;
         let mut payload = src[header_len..consumed].to_vec();
         if masked {
             Self::apply_mask(&mut payload, mask);

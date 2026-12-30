@@ -1,6 +1,6 @@
 //! Accepted-connection state owned by the listening server.
 
-use std::{cell::Cell, net::SocketAddr, os::fd::RawFd, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, net::SocketAddr, os::fd::RawFd, rc::Rc};
 
 use liburing::Completion;
 #[path = "word.rs"]
@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     IoUringSocket, SubsystemInbox, WebSocketSessionId,
+    inbox::DeferredResponse,
     proto::{BytesMut, Http1ServerCodec, Http2Connection, WebSocketCodec},
     websocket_server::WebSocketUpgradeHandler,
 };
@@ -34,6 +35,11 @@ pub(super) struct Conn {
     pub(super) raw: BytesMut,
     pub(super) plain: BytesMut,
     pub(super) pending: BytesMut,
+    pub(super) high_water: usize,
+    pub(super) input_limit: usize,
+    pub(super) outbound: Option<BytesMut>,
+    pub(super) replies: VecDeque<DeferredResponse>,
+    pub(super) close_sent: bool,
     pub(super) inflight_tx: usize,
     pub(super) io_state: ServerIoWord,
 
@@ -43,6 +49,12 @@ pub(super) struct Conn {
     pub(super) websocket: Option<WebSocketCodec>,
     pub(super) websocket_id: Option<WebSocketSessionId>,
     pub(super) gates: Vec<(Option<u32>, Rc<Cell<bool>>)>,
+}
+
+impl Conn {
+    pub(super) fn backpressured(&self) -> bool {
+        self.outbound.is_some() || self.pending.len() >= self.high_water
+    }
 }
 
 pub(super) struct State<S> {
@@ -124,6 +136,7 @@ impl<S> State<S> {
         let Some(conn) = conn_mut(&mut self.conns, slot) else {
             return;
         };
+        conn.replies.retain(|reply| reply.stream_id != stream);
         let mut removed = 0u32;
         conn.gates.retain(|(id, gate)| {
             if *id == stream {
@@ -145,6 +158,7 @@ impl<S> State<S> {
         for (_, gate) in &conn.gates {
             gate.set(false);
         }
+        conn.replies.clear();
         conn.gates.clear();
         conn.outstanding = 0;
     }
@@ -154,6 +168,10 @@ impl<S> State<S> {
         self.fail_all_gates(slot);
         if let Some(conn) = conn_mut(&mut self.conns, slot) {
             conn.mode = Mode::Dead;
+            conn.raw.clear();
+            conn.plain.clear();
+            conn.websocket_id = None;
+            conn.http2 = None;
             conn.io_state.set_http_close(true);
             conn.io_state.set_close_pending(
                 conn.pending.is_empty() && !conn.io_state.send_on() && !conn.io_state.recv_on(),

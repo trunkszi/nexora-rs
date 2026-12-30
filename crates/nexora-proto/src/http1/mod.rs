@@ -4,7 +4,7 @@ use uarch::prelude::*;
 
 mod codec;
 
-pub use codec::{Http1ClientCodec, Http1ServerCodec};
+pub use codec::{Http1ClientCodec, Http1ServerCodec, find_header_end};
 
 use crate::{Bytes, Headers, ProtoError, Result, Uri};
 

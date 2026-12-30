@@ -170,8 +170,10 @@ ambiguous framing fail before consumption. HTTP/1.0 rejects Transfer-Encoding.
 `Http1KeepAlive` reports `KeepAlive`, `Close`, or `Upgrade`; `Http1Event` represents completion/upgrade
 events. Supply the request method when decoding responses for HEAD and CONNECT semantics. A 101 response or
 WebSocket upgrade request consumes exactly through `\r\n\r\n`; pass the remaining buffer to `WebSocketCodec`.
-Body-bearing upgrades are rejected. The decoder has no EOF signal and explicitly rejects EOF-delimited
-response bodies; use fixed-length or chunked framing.
+Body-bearing upgrades are rejected. For close-delimited HTTP/1.0 and HTTP/1.1
+responses, call `Http1ClientCodec::finish_eof()` at TCP EOF. Over TLS,
+first verify a clean `close_notify` with `TlsSession::feed_eof()`.
+`HttpClient` performs these checks and retires the connection.
 
 ## HTTP/2 multiplexing, compression, and flow control
 
@@ -645,3 +647,11 @@ compile-pass and compile-fail fixtures. Runtime targets use controlled peers and
 evidence boundaries distinct: unavailable io_uring or native prerequisites are not passing runtime tests.
 Generate rustdoc for the complete public API, including lower-level inbox, DNS, pool, socket, and frame
 helpers.
+
+## Qualification
+
+The standalone suite checks protocol conformance, TLS interoperability,
+`io_uring` and buffer lifetimes, fuzzing and Miri, DNS and gateway resilience,
+and performance under sustained load. Follow the [qualification guide](qualification/README.md)
+to run one suite or all six. The [results](qualification/RESULTS.md) record the
+measured revision, certificate differences, negative controls, and benchmark comparisons.

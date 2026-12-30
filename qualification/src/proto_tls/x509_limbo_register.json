@@ -1,0 +1,359 @@
+[
+  {
+    "case_id": "pathlen::max-chain-depth-1-self-issued",
+    "expected": "SUCCESS",
+    "actual": "FAILURE",
+    "verify_error": "unable to get local issuer certificate",
+    "reason": "The depth limit of AWS-LC counts every intermediate, including self-issued ones."
+  },
+  {
+    "case_id": "pathlen::validation-ignores-pathlen-in-leaf",
+    "expected": "SUCCESS",
+    "actual": "FAILURE",
+    "verify_error": "unsupported certificate purpose",
+    "reason": "The key usage of this CA certificate does not permit a TLS server, so AWS-LC refuses it as a leaf."
+  },
+  {
+    "case_id": "rfc5280::aki::cross-signed-root-missing-aki",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora accepts every certificate in the trust store as an anchor, also a cross-signed one. AWS-LC does not require authorityKeyIdentifier for path validation."
+  },
+  {
+    "case_id": "rfc5280::aki::intermediate-missing-aki",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must add authorityKeyIdentifier. AWS-LC does not require it for path validation."
+  },
+  {
+    "case_id": "rfc5280::aki::leaf-missing-aki",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must add authorityKeyIdentifier. AWS-LC does not require it for path validation."
+  },
+  {
+    "case_id": "rfc5280::ca-as-leaf",
+    "expected": "SUCCESS",
+    "actual": "FAILURE",
+    "verify_error": "unsupported certificate purpose",
+    "reason": "The key usage of this CA certificate does not permit a TLS server, so AWS-LC refuses it as a leaf."
+  },
+  {
+    "case_id": "rfc5280::ca-empty-subject",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must name every CA. nexora accepts every certificate in the trust store as an anchor, and AWS-LC does not require a subject."
+  },
+  {
+    "case_id": "rfc5280::leaf-ku-keycertsign",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not combine keyCertSign with a leaf. The certificate still cannot act as a CA."
+  },
+  {
+    "case_id": "rfc5280::nc::invalid-dnsname-leading-period",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC accepts a DNS name constraint with a leading period and applies it to subdomains."
+  },
+  {
+    "case_id": "rfc5280::nc::nc-permits-invalid-dns-san",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The malformed name ends with the permitted suffix, and AWS-LC does not check its syntax for the constraint."
+  },
+  {
+    "case_id": "rfc5280::nc::not-allowed-in-ee-critical",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not add nameConstraints to a leaf. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::nc::not-allowed-in-ee-noncritical",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not add nameConstraints to a leaf. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::nc::permitted-dns-match-noncritical",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC enforces nameConstraints but does not require the extension to be critical."
+  },
+  {
+    "case_id": "rfc5280::nc::permitted-empty-sequence-excluded-nonempty",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC treats an empty permittedSubtrees as absent and still enforces the excluded subtrees."
+  },
+  {
+    "case_id": "rfc5280::nc::permitted-nonempty-excluded-empty-sequence",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC treats an empty excludedSubtrees as absent and still enforces the permitted subtrees."
+  },
+  {
+    "case_id": "rfc5280::pc::ica-noncritical-pc",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must mark policyConstraints as critical. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::root-non-critical-basic-constraints",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must mark basicConstraints as critical. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::san::noncritical-with-empty-subject",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must mark subjectAltName as critical if the subject is empty. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::serial::negative",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The leaf is itself in the trust store, so nexora trusts it by exact match. AWS-LC does not check the sign of a serial number."
+  },
+  {
+    "case_id": "rfc5280::serial::too-long",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must limit serial numbers to 20 octets. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::serial::zero",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must use a positive serial number. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "rfc5280::ski::intermediate-missing-ski",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must add subjectKeyIdentifier. AWS-LC does not require it for path validation."
+  },
+  {
+    "case_id": "rfc5280::ski::root-missing-ski",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must add subjectKeyIdentifier. AWS-LC does not require it for path validation."
+  },
+  {
+    "case_id": "rfc5280::validity::notafter-exact",
+    "expected": "SUCCESS",
+    "actual": "FAILURE",
+    "verify_error": "certificate has expired",
+    "reason": "AWS-LC treats the last second of the validity period as expired."
+  },
+  {
+    "case_id": "rfc5280::validity::notafter-fractional",
+    "expected": "SUCCESS",
+    "actual": "FAILURE",
+    "verify_error": "certificate has expired",
+    "reason": "AWS-LC compares whole seconds and treats the last second of the validity period as expired."
+  },
+  {
+    "case_id": "webpki::aki::root-with-aki-all-fields",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The Baseline Requirements forbid this authorityKeyIdentifier in a root. nexora accepts every certificate in the trust store as an anchor and does not check its key identifiers."
+  },
+  {
+    "case_id": "webpki::aki::root-with-aki-authoritycertissuer",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The Baseline Requirements forbid this authorityKeyIdentifier in a root. nexora accepts every certificate in the trust store as an anchor and does not check its key identifiers."
+  },
+  {
+    "case_id": "webpki::aki::root-with-aki-authoritycertserialnumber",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The Baseline Requirements forbid this authorityKeyIdentifier in a root. nexora accepts every certificate in the trust store as an anchor and does not check its key identifiers."
+  },
+  {
+    "case_id": "webpki::aki::root-with-aki-missing-keyidentifier",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The Baseline Requirements restrict authorityKeyIdentifier in a root. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "webpki::aki::root-with-aki-ski-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "The Baseline Requirements forbid this authorityKeyIdentifier in a root. nexora accepts every certificate in the trust store as an anchor and does not check its key identifiers."
+  },
+  {
+    "case_id": "webpki::cn::case-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::ipv4-hex-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::ipv4-leading-zeros-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::ipv6-non-rfc5952-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::ipv6-uncompressed-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::ipv6-uppercase-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::not-in-san",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::punycode-not-in-san",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::cn::utf8-vs-punycode-mismatch",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora never uses the common name for the identity check, so it does not compare it with subjectAltName."
+  },
+  {
+    "case_id": "webpki::ee-basicconstraints-ca",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not set cA in a leaf. The certificate lacks keyCertSign, so it still cannot act as a CA."
+  },
+  {
+    "case_id": "webpki::eku::ee-anyeku",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not add anyExtendedKeyUsage to a leaf. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "webpki::eku::ee-critical-eku",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not mark extKeyUsage as critical. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "webpki::eku::ee-without-eku",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "RFC 5280 permits every purpose without extKeyUsage. Only the Baseline Requirements demand the extension."
+  },
+  {
+    "case_id": "webpki::eku::root-has-eku",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not add extKeyUsage to a root. AWS-LC does not check this issuance rule."
+  },
+  {
+    "case_id": "webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora requires RSA keys of at least 2048 bits. A size that is a multiple of 8 is an issuance rule of the Baseline Requirements."
+  },
+  {
+    "case_id": "webpki::forbidden-rsa-not-divisible-by-8-in-root",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "nexora requires RSA keys of at least 2048 bits. A size that is a multiple of 8 is an issuance rule of the Baseline Requirements."
+  },
+  {
+    "case_id": "webpki::malformed-aia",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "authorityInfoAccess is not critical, and path validation does not read it."
+  },
+  {
+    "case_id": "webpki::nc::intermediate-permitted-excluded-subtrees-both-empty-sequences",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC treats empty subtrees as absent."
+  },
+  {
+    "case_id": "webpki::nc::intermediate-permitted-excluded-subtrees-both-null",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "AWS-LC treats subtrees that contain an ASN.1 NULL as absent."
+  },
+  {
+    "case_id": "webpki::san::public-suffix-multi-label-wildcard-san",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Neither AWS-LC nor nexora has a list of public suffixes."
+  },
+  {
+    "case_id": "webpki::san::san-critical-with-nonempty-subject",
+    "expected": "FAILURE",
+    "actual": "SUCCESS",
+    "verify_error": "ok",
+    "reason": "Issuers must not mark subjectAltName as critical if a subject exists. AWS-LC does not check this issuance rule."
+  }
+]

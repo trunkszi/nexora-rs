@@ -8,6 +8,8 @@ use super::{
 };
 
 /// Reusable AWS-LC TLS 1.3 client trust and identity policy.
+/// Beyond path and name checks, verified peers must not use RSA keys below 2048
+/// bits, DSA keys, MD5 or SHA-1 signatures, or partial-label wildcard names.
 #[derive(Debug, Clone)]
 pub struct TlsClientConfig {
     pub(super) alpn: Vec<Vec<u8>>,
@@ -89,6 +91,9 @@ impl TlsClientConfig {
 }
 
 /// Reusable TLS 1.3 server identity and ALPN preference order.
+/// A non-empty ALPN list is mandatory: clients that omit ALPN or share no protocol
+/// receive a fatal `no_application_protocol` alert. An empty list accepts any client.
+/// Required client certificates follow the strength policy of [`TlsClientConfig`].
 #[derive(Debug, Clone)]
 pub struct TlsServerConfig {
     pub(super) inner: Arc<Context>,

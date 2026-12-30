@@ -1,0 +1,86 @@
+{
+  "tls_interop": {
+    "requirements": {
+      "commands": {
+        "openssl": "^OpenSSL 3\\.",
+        "go": "^go version go1\\.25\\b",
+        "docker": "^Docker version \\d"
+      },
+      "images": ["nginx:1.28.0-alpine"],
+      "corpora": {
+        "x509-limbo/limbo.json": {
+          "url": "https://raw.githubusercontent.com/C2SP/x509-limbo/815c1fbd1e84768bfb7d4b830f358a3e234a0901/limbo.json",
+          "sha256": "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540"
+        }
+      }
+    },
+    "parameters": {
+      "matrix": {
+        "version": "1.3",
+        "ciphers": ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"],
+        "alpn": ["h2", "http/1.1"],
+        "mtls": [false, true],
+        "peers_without_cipher_choice": ["go"]
+      },
+      "truncated_eof_cuts": ["record_boundary", "inside_tag", "inside_content"],
+      "weak_credentials": [
+        "rsa_1024", "rsa_2047", "dsa_2048", "md5_signature", "sha1_signature", "partial_wildcard",
+        "corrupt_pem_tail"
+      ],
+      "x509_limbo": {
+        "namespaces": {
+          "quick": ["cve", "invalid", "pathlen", "pathological", "rfc5280", "webpki"],
+          "full": ["cve", "invalid", "pathlen", "pathological", "rfc5280", "webpki", "bettertls"]
+        },
+        "validation_kind": "SERVER",
+        "excluded_features": ["has-crl", "has-mldsa"],
+        "divergence_register": {
+          "path": "src/proto_tls/x509_limbo_register.json",
+          "entry": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["case_id", "expected", "actual", "verify_error", "reason"],
+            "properties": {
+              "case_id": {"type": "string", "minLength": 1},
+              "expected": {"type": "string", "enum": ["SUCCESS", "FAILURE"]},
+              "actual": {"type": "string", "enum": ["SUCCESS", "FAILURE"]},
+              "verify_error": {"type": "string", "minLength": 1},
+              "reason": {"type": "string", "minLength": 1}
+            }
+          },
+          "stale_entries": "A selected case whose entry no longer matches the observed result fails the suite."
+        }
+      }
+    },
+    "cases": {
+      "tls_interop.openssl_client": {"handshakes": {"min": 12}, "failures": 0},
+      "tls_interop.openssl_server": {"handshakes": {"min": 12}, "failures": 0},
+      "tls_interop.go_client": {"handshakes": {"min": 4}, "failures": 0},
+      "tls_interop.go_server": {"handshakes": {"min": 4}, "failures": 0},
+      "tls_interop.rustls_client": {"handshakes": {"min": 12}, "failures": 0},
+      "tls_interop.rustls_server": {"handshakes": {"min": 12}, "failures": 0},
+      "tls_interop.nginx": {"handshakes": {"min": 12}, "failures": 0},
+      "tls_interop.tls12_downgrade": {"attempts": {"min": 2}, "accepted": 0},
+      "tls_interop.missing_alpn": {"attempts": {"min": 1}, "accepted": 0},
+      "tls_interop.trailing_dot_sni": {"handshakes": {"min": 1}, "names_sent_with_dot": 0, "failures": 0},
+      "tls_interop.fatal_alert_flush": {"provoked_alerts": {"min": 2}, "missing_alerts": 0},
+      "tls_interop.truncated_eof": {"cuts": 3, "undetected": 0},
+      "tls_interop.x509_limbo": {
+        "executed": {"quick": 186, "full": 9758},
+        "unregistered_divergences": 0,
+        "stale_register_entries": 0
+      },
+      "tls_interop.weak_credentials": {"attempts": 7, "accepted": 0}
+    },
+    "negative_controls": {
+      "tls_interop.neg_skip_hostname_check": {
+        "violation": "tls_hostname_bypass_caught",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "tls_interop.neg_accept_tls12_downgrade": {
+        "violation": "tls12_downgrade_caught",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}

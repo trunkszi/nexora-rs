@@ -474,7 +474,7 @@ dependencies = [
 [[package]]
 name = "liburing"
 version = "0.0.2"
-source = "git+https://github.com/trunkszi/liburing-rs.git?branch=main#644edbc2c7a8670e9a7b48c340c05bcc64c9778b"
+source = "git+https://github.com/trunkszi/liburing-rs.git?branch=main#41ccfcb815de3804b9ab80940f6b47444cc16aca"
 dependencies = [
  "libc",
  "thiserror",
@@ -620,6 +620,15 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit",
 ]
 
 [[package]]
@@ -945,9 +954,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.22+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
+dependencies = [
+ "indexmap",
+ "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
 name = "uarch"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 dependencies = [
  "uarch-arch",
  "uarch-core",
@@ -959,7 +998,7 @@ dependencies = [
 [[package]]
 name = "uarch-arch"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 dependencies = [
  "uarch-core",
  "uarch-tiers",
@@ -968,7 +1007,7 @@ dependencies = [
 [[package]]
 name = "uarch-core"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 dependencies = [
  "thiserror",
 ]
@@ -976,7 +1015,7 @@ dependencies = [
 [[package]]
 name = "uarch-detect"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 dependencies = [
  "thiserror",
  "uarch-arch",
@@ -986,7 +1025,7 @@ dependencies = [
 [[package]]
 name = "uarch-macros"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -997,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "uarch-tiers"
 version = "0.1.0"
-source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#be6ddf32147aa2d82eaea36e70aad94c038ba9d5"
+source = "git+https://github.com/trunkszi/uarch-rs.git?branch=main#68cf8b431c2cca2a3be2ae2092fdd25344978644"
 
 [[package]]
 name = "unicode-ident"
@@ -1008,8 +1047,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "uring-macros"
 version = "0.0.2"
-source = "git+https://github.com/trunkszi/liburing-rs.git?branch=main#644edbc2c7a8670e9a7b48c340c05bcc64c9778b"
+source = "git+https://github.com/trunkszi/liburing-rs.git?branch=main#41ccfcb815de3804b9ab80940f6b47444cc16aca"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1204,6 +1244,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "wit-bindgen"

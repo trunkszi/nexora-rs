@@ -12,6 +12,7 @@ use super::*;
 #[derive(Debug)]
 struct CachedAnswer {
     entry: DnsCacheEntry,
+    family_expiry: [Option<Instant>; 2],
     cursor: u64,
     divisor: FastDivisorU64,
 }
@@ -97,16 +98,54 @@ impl DnsCache {
             Some(expiry) => expiry,
             None => now,
         };
+        let mut family_expiry = [None; 2];
+        for addr in &addrs {
+            family_expiry[usize::from(addr.is_ipv6())] = Some(expires_at);
+        }
+        let mut addrs = addrs;
+        if let Some(old) = self.entries.remove(&key) {
+            let replaced = family_expiry;
+            for addr in old.entry.addrs {
+                let family = usize::from(addr.is_ipv6());
+                if replaced[family].is_none()
+                    && old.family_expiry[family].is_some_and(|until| until > now)
+                {
+                    family_expiry[family] = old.family_expiry[family];
+                    addrs.push(addr);
+                }
+            }
+        }
+        let expires_at = family_expiry.iter().flatten().copied().min().unwrap_or(now);
         let divisor =
             FastDivisorU64::new(NonZeroU64::new(addrs.len() as u64).unwrap_or(NonZeroU64::MIN));
         drop(self.entries.insert(
             key,
             CachedAnswer {
                 entry: DnsCacheEntry { addrs, expires_at },
+                family_expiry,
                 cursor: 0,
                 divisor,
             },
         ));
+    }
+
+    /// Identify a missing family before a fast cached answer for the other
+    /// family can take the only connection attempt.
+    pub(crate) fn expired_family(
+        &self,
+        host: &str,
+        port: u16,
+        now: Instant,
+    ) -> Option<AddressFamily> {
+        let [v4, v6] = self
+            .entries
+            .get(&(normalize_host(host), port))?
+            .family_expiry;
+        match (v4?, v6?) {
+            (a, b) if a <= now && b > now => Some(AddressFamily::Ipv4),
+            (a, b) if b <= now && a > now => Some(AddressFamily::Ipv6),
+            _ => None,
+        }
     }
 
     /// Returns a live answer, rotating the preferred address on each cache hit.
@@ -119,6 +158,24 @@ impl DnsCache {
     /// This function does not panic.
     pub fn lookup(&mut self, host: &str, port: u16, now: Instant) -> Option<Vec<SocketAddr>> {
         let key = (normalize_host(host), port);
+        if let Some(answer) = self.entries.get_mut(&key)
+            && answer.entry.is_expired(now)
+        {
+            answer.entry.addrs.retain(|addr| {
+                answer.family_expiry[usize::from(addr.is_ipv6())].is_some_and(|until| until > now)
+            });
+            if let Some(len) = NonZeroU64::new(answer.entry.addrs.len() as u64) {
+                answer.divisor = FastDivisorU64::new(len);
+                answer.cursor = 0;
+                answer.entry.expires_at = answer
+                    .family_expiry
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .unwrap_or(now);
+            }
+        }
         match self.entries.get_mut(&key) {
             Some(answer) if !answer.entry.is_expired(now) => {
                 prefetch_read::<L1, _>(answer.entry.addrs.as_ptr());

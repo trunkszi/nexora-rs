@@ -7,4 +7,4 @@ pub use frame::{
     WebSocketCloseCode, WebSocketCloseFrame, WebSocketCodec, WebSocketConfig, WebSocketFrame,
     WebSocketMessage, WebSocketOpcode, WebSocketRole,
 };
-pub use handshake::WebSocketHandshake;
+pub use handshake::{WebSocketHandshake, generate_client_key};

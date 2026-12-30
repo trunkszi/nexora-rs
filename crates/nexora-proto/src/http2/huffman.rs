@@ -369,7 +369,14 @@ pub fn huffman_encoded_len(input: &[u8]) -> usize {
 ///
 /// Panics if growing the decoded buffer exceeds its maximum capacity.
 pub fn huffman_decode(input: &[u8]) -> Result<Vec<u8>> {
-    decode::decode(input)
+    let mut out = Vec::with_capacity(input.len());
+    decode::decode(input, &mut out)?;
+    Ok(out)
+}
+
+/// Appends decoded octets so that callers can reuse one buffer.
+pub(super) fn huffman_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    decode::decode(input, out)
 }
 
 #[cfg(test)]

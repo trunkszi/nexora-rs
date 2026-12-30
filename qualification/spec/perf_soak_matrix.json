@@ -1,0 +1,58 @@
+{
+  "bench_soak_tma": {
+    "requirements": {
+      "commands": {
+        "wrk2": "^wrk 4\\.",
+        "h2load": "^h2load nghttp2/\\d+\\.",
+        "docker": "^Docker version \\d",
+        "perf": "^perf version"
+      },
+      "images": ["nginx:1.28.0-alpine"],
+      "corpora": {}
+    },
+    "parameters": {
+      "block_order": ["nexora", "nginx", "nginx", "nexora"],
+      "requests_per_second": {"quick": 5000, "full": 20000},
+      "ring_modes": ["event_driven", "sqpoll"],
+      "soak_seconds": {"quick": 15, "full": 600},
+      "severe_stall": {"backlog_us": 50000, "minimum_rps_percent": 90},
+      "codegen_probes": [
+        "nexora_probe_socket_step", "nexora_probe_h2_frame_header", "nexora_probe_ws_mask",
+        "nexora_probe_pool_select"
+      ],
+      "cross_language": {
+        "repo": "nexora",
+        "metrics": ["throughput_rps", "p50_us", "p99_us", "p999_us"],
+        "cases": ["h1_wrk2", "h2_h2load", "ws_echo", "ring_modes"]
+      }
+    },
+    "cases": {
+      "bench_soak_tma.h1_wrk2": {"blocks": 3, "min_samples": {"min": 10000}, "errors": 0},
+      "bench_soak_tma.h2_h2load": {"blocks": 3, "min_samples": {"min": 10000}, "errors": 0},
+      "bench_soak_tma.ws_echo": {"blocks": 3, "min_samples": {"min": 10000}, "errors": 0},
+      "bench_soak_tma.ring_modes": {"modes": 2, "blocks": 3, "min_samples": {"min": 10000}, "errors": 0},
+      "bench_soak_tma.steady_state": {
+        "operations": {"min": 100000},
+        "heap_allocations": 0,
+        "extra_syscalls": 0,
+        "syscall_counter_self_test": 1
+      },
+      "bench_soak_tma.codegen_and_pmu": {"probes": 4, "ir_violations": 0, "pmu_samples": {"min": 1}, "c2c_samples": {"min": 1}},
+      "bench_soak_tma.mixed_soak": {
+        "seconds": {"quick": {"min": 15}, "full": {"min": 600}},
+        "operations": {"min": 1},
+        "errors": 0,
+        "rss_drift_mib": {"max": 2},
+        "fd_delta": 0,
+        "timers_delta": 0,
+        "leaked_slots": 0
+      }
+    },
+    "negative_controls": {
+      "bench_soak_tma.neg_steady_alloc_injected": {
+        "violation": "steady_heap_allocation_detected",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}

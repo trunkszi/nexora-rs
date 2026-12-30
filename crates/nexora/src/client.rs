@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -15,6 +15,7 @@ mod config;
 mod connect;
 mod driver;
 mod shutdown;
+mod timers;
 
 pub use config::{ClientBuilder, ClientConfig};
 
@@ -28,7 +29,7 @@ use crate::{
     },
     pool::{
         ConnKind, Connection, OpKind, OriginKey, OriginPool, OriginState, WaiterRemoval,
-        next_token, operation_id, stage_cancel, stage_recv, stage_send,
+        next_token, operation_id, stage_recv, stage_send,
     },
 };
 
@@ -38,6 +39,7 @@ struct PendingRequest {
     redirects: usize,
     callback: Option<ResponseCallback>,
     phase: Phase,
+    expansion_attempted: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +49,7 @@ enum Phase {
     Http2(u64, u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TimerKind {
     User(TimerId),
     Request(RequestId),
@@ -78,9 +81,11 @@ pub struct HttpClient {
     pool: OriginPool,
     resolver: HostResolver,
     dns: HashMap<OriginKey, DnsProgress>,
-    origin_ips: HashMap<OriginKey, Vec<SocketAddr>>,
+    deadlines: HashMap<TimerKind, liburing::OperationId>,
+    retired: Vec<liburing::OperationId>,
     requests: HashMap<RequestId, PendingRequest>,
     conns: HashMap<u64, Connection>,
+    unclaimed_ready: Vec<u64>,
     ops: HashMap<u64, OpKind>,
     timers: HashMap<u64, TimerEntry>,
     inbox: SubsystemInbox,
@@ -90,7 +95,6 @@ pub struct HttpClient {
     draining: HashSet<u64>,
     next_conn: u64,
     shutting_down: bool,
-    cancelling: HashSet<u64>,
 }
 
 impl HttpClient {
@@ -128,9 +132,11 @@ impl HttpClient {
             pool,
             resolver,
             dns: HashMap::new(),
-            origin_ips: HashMap::new(),
+            deadlines: HashMap::new(),
+            retired: Vec::new(),
             requests: HashMap::new(),
             conns: HashMap::new(),
+            unclaimed_ready: Vec::new(),
             ops: HashMap::new(),
             timers: HashMap::new(),
             inbox: SubsystemInbox::new(),
@@ -138,7 +144,6 @@ impl HttpClient {
             draining: HashSet::new(),
             next_conn: 1,
             shutting_down: false,
-            cancelling: HashSet::new(),
         })
     }
 
@@ -306,27 +311,57 @@ impl HttpClient {
         }
         self.drain_commands(proactor)?;
         self.apply_intents(proactor)?;
-        for (_, connection) in self.pool.expired(Instant::now()) {
-            // The pool reports only connections without a live exchange or
-            // stream, so every reported token is safe to close.
-            if let Some(conn) = self.conns.get_mut(&connection) {
-                conn.want_close = true;
-            }
-        }
+        self.cancel_retired(|op| proactor.cancel(op))?;
+        drop(self.expire_connections(Instant::now()));
         let ids: Vec<u64> = self.conns.keys().copied().collect();
         for id in ids {
             self.flush_connection(proactor, id)?;
         }
-        let queued: Vec<RequestId> = self
-            .requests
-            .iter()
-            .filter(|(_, entry)| matches!(entry.phase, Phase::Queued))
-            .map(|(id, _)| *id)
-            .collect();
+        let queued = self.pool.queued_requests();
         for id in queued {
             self.route(proactor, id)?;
         }
+        if !self.unclaimed_ready.is_empty() {
+            self.account_ready(proactor)?;
+        }
         self.resolver.flush(proactor)
+    }
+
+    fn expire_connections(&mut self, now: Instant) -> Vec<(OriginKey, u64)> {
+        let expired = self.pool.expired(now);
+        // Retire every token before a fallible flush can interrupt this pass.
+        for (_, id) in &expired {
+            if let Some(conn) = self.conns.get_mut(id) {
+                conn.want_close = true;
+            }
+        }
+        expired
+    }
+
+    fn account_ready(&mut self, proactor: &mut Proactor) -> Result<()> {
+        // Give queued requests first claim even when the idle limit is zero.
+        let now = Instant::now();
+        let mut marked = false;
+        for id in self.unclaimed_ready.drain(..) {
+            let Some(conn) = self.conns.get(&id) else {
+                continue;
+            };
+            if conn.want_close || self.draining.contains(&id) {
+                continue;
+            }
+            if (conn.kind == ConnKind::Http1 && conn.current.is_none())
+                || (conn.kind == ConnKind::Http2 && conn.streams.is_empty())
+            {
+                self.pool.mark_idle(&conn.key, id, now);
+                marked = true;
+            }
+        }
+        if marked {
+            for (_, id) in self.expire_connections(now) {
+                self.flush_connection(proactor, id)?;
+            }
+        }
+        Ok(())
     }
 
     fn admit(
@@ -356,6 +391,7 @@ impl HttpClient {
                 redirects: 0,
                 callback: Some(callback),
                 phase: Phase::Queued,
+                expansion_attempted: false,
             },
         );
         if let Err((error, _callback)) = self.arm_timer(
@@ -364,10 +400,10 @@ impl HttpClient {
             TimerKind::Request(id),
             None,
         ) {
-            return Err(self.reject(id, &key, error));
+            return Err(self.reject(proactor, id, &key, error));
         }
         if let Err(error) = self.route(proactor, id) {
-            return Err(self.reject(id, &key, error));
+            return Err(self.reject(proactor, id, &key, error));
         }
         Ok(())
     }
@@ -377,26 +413,48 @@ impl HttpClient {
     /// A rejected request is the last waiter often enough (the triggering
     /// submission is frequently alone) that it must release the origin exactly
     /// like [`Self::abort`] does, including the shared DNS query.
-    fn reject(&mut self, id: RequestId, key: &OriginKey, error: Error) -> AdmitFailure {
+    fn reject(
+        &mut self,
+        proactor: &mut Proactor,
+        id: RequestId,
+        key: &OriginKey,
+        error: Error,
+    ) -> AdmitFailure {
+        self.retire_timer(TimerKind::Request(id));
+        let _retry_on_step = self.cancel_retired(|op| proactor.cancel(op));
         let callback = self.requests.remove(&id).and_then(|entry| entry.callback);
+        self.remove_waiter(key, id);
+        AdmitFailure { error, callback }
+    }
+
+    fn remove_waiter(&mut self, key: &OriginKey, id: RequestId) {
         if self.pool.remove_waiter(key, id) == WaiterRemoval::RemovedLast {
             let handles = self.pool.take_query_handles(key);
             self.resolver.cancel_queries(&handles);
             drop(self.dns.remove(key));
-            self.pool.set_state(key, OriginState::Idle);
+            let state = self.live_state(key).unwrap_or(OriginState::Idle);
+            self.pool.set_state(key, state);
         }
-        AdmitFailure { error, callback }
     }
 
     fn route(&mut self, proactor: &mut Proactor, id: RequestId) -> Result<()> {
         let Some(key) = self.requests.get(&id).map(|entry| entry.origin.clone()) else {
             return Ok(());
         };
+        if self
+            .pool
+            .entry_ref(&key)
+            .and_then(|entry| entry.waiters.front())
+            != Some(&id)
+        {
+            return Ok(());
+        }
         match self.pool.state(&key).unwrap_or(OriginState::Idle) {
             OriginState::ReadyHttp1 => {
                 let idle = self.conns.values().find(|conn| {
                     conn.kind == ConnKind::Http1
                         && conn.current.is_none()
+                        && conn.plain.is_empty()
                         && !conn.want_close
                         && conn.key == key
                 });
@@ -407,9 +465,8 @@ impl HttpClient {
                 if self.pool.connection_count(&key) < self.config.pool.max_connections_per_origin {
                     // Keep the waiter queued: the handshake that just started
                     // takes it, and parallel connections fan out to the limit.
-                    return self.open_connection(proactor, &key);
+                    return self.expand_origin(proactor, &key, id);
                 }
-                self.pool.push_waiter(&key, id);
                 Ok(())
             }
             OriginState::ReadyHttp2 => {
@@ -427,27 +484,18 @@ impl HttpClient {
                     self.pool.remove_waiter(&key, id);
                     return self.dispatch(proactor, conn, id, ConnKind::Http2);
                 }
-                if self.live_state(&key) == Some(OriginState::ReadyHttp2) {
-                    // Every connection is at its stream limit; a stream
-                    // completion re-routes this waiter on a later turn.
-                    self.pool.push_waiter(&key, id);
+                if self.pool.connection_count(&key) >= self.config.pool.max_connections_per_origin {
                     return Ok(());
                 }
-                // No multiplexed connection remains (for example after
-                // GOAWAY), so the origin needs a replacement connection.
-                self.open_connection(proactor, &key)
+                self.expand_origin(proactor, &key, id)
             }
             OriginState::Idle | OriginState::Closed => {
                 if self.has_connecting(&key) {
-                    self.pool.push_waiter(&key, id);
                     return Ok(());
                 }
                 self.start_origin(proactor, &key)
             }
-            _ => {
-                self.pool.push_waiter(&key, id);
-                Ok(())
-            }
+            _ => Ok(()),
         }
     }
 
@@ -539,16 +587,13 @@ impl HttpClient {
             // that would otherwise hold its descriptor open indefinitely.
             let targets = [conn.rx_op, conn.send_op, conn.connect_op];
             for target in targets.into_iter().flatten() {
-                let token = target.payload().raw();
-                if !self.cancelling.contains(&token) {
-                    stage_cancel(proactor, self.config.net_subsystem, target)?;
-                    let _inserted = self.cancelling.insert(token);
-                }
+                proactor.cancel(target)?;
             }
         }
         conn.flush(proactor, self.config.net_subsystem, &mut self.ops)?;
         if self.draining.contains(&id)
             && conn.streams.is_empty()
+            && conn.out.is_empty()
             && conn.tx_pending.is_empty()
             && conn.tx_inflight.is_empty()
         {
@@ -573,30 +618,16 @@ impl HttpClient {
         let Some(entry) = self.requests.remove(&id) else {
             return false;
         };
+        self.retire_timer(TimerKind::Request(id));
         match entry.phase {
-            Phase::Queued => {
-                if self.pool.remove_waiter(&entry.origin, id) == WaiterRemoval::RemovedLast {
-                    let handles = self.pool.take_query_handles(&entry.origin);
-                    self.resolver.cancel_queries(&handles);
-                    drop(self.dns.remove(&entry.origin));
-                    self.pool.set_state(&entry.origin, OriginState::Idle);
-                }
-            }
+            Phase::Queued => self.remove_waiter(&entry.origin, id),
             Phase::Http1(conn) => {
-                let (rx, send) = match self.conns.get_mut(&conn) {
-                    Some(connection) => {
-                        connection.current = None;
-                        connection.want_close = true;
-                        (connection.rx_op, connection.send_op)
-                    }
-                    None => (None, None),
-                };
-                self.pool.remove_connection(&entry.origin, conn);
-                for target in [rx, send].into_iter().flatten() {
-                    if stage_cancel(proactor, self.config.net_subsystem, target).is_ok() {
-                        let _inserted = self.cancelling.insert(target.payload().raw());
-                    }
+                if let Some(connection) = self.conns.get_mut(&conn) {
+                    connection.current = None;
+                    connection.want_close = true;
                 }
+                self.pool.remove_connection(&entry.origin, conn);
+                drop(self.flush_connection(proactor, conn));
             }
             Phase::Http2(conn, stream) => {
                 if let Some(connection) = self.conns.get_mut(&conn) {
@@ -609,6 +640,34 @@ impl HttpClient {
                 self.release_stream(conn);
             }
         }
+        if matches!(entry.phase, Phase::Queued)
+            && self
+                .pool
+                .entry_ref(&entry.origin)
+                .is_some_and(|e| e.waiters.is_empty())
+        {
+            let ids: Vec<_> = self
+                .conns
+                .values()
+                .filter(|c| {
+                    c.key == entry.origin
+                        && matches!(c.kind, ConnKind::Connecting | ConnKind::Handshaking)
+                })
+                .map(|c| c.id)
+                .collect();
+            for conn in ids {
+                self.retire_timer(TimerKind::Connect(conn));
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    c.want_close = true;
+                }
+                self.pool.remove_connection(&entry.origin, conn);
+                drop(self.flush_connection(proactor, conn));
+            }
+            if self.pool.connection_count(&entry.origin) == 0 {
+                self.pool.set_state(&entry.origin, OriginState::Idle);
+            }
+        }
+        let _retry_on_step = self.cancel_retired(|op| proactor.cancel(op));
         if let Some(callback) = entry.callback {
             let mut ctx = self.inbox.context();
             callback(&mut ctx, id, Err(error));
@@ -622,17 +681,22 @@ impl HttpClient {
                 Intent::Abort(id, error) => drop(self.abort(proactor, id, error)),
                 Intent::FailConnection(id, error) => self.fail_connection(id, error),
                 Intent::Retry(key, errno) => {
-                    let more = self
-                        .pool
-                        .entry_ref(&key)
-                        .is_some_and(|entry| !entry.candidate_ips.is_empty());
-                    if more {
+                    let Some(entry) = self.pool.entry_ref(&key) else {
+                        continue;
+                    };
+                    if entry.waiters.is_empty() {
+                        continue;
+                    }
+                    if self.has_connecting(&key) {
+                        continue;
+                    }
+                    if !entry.candidate_ips.is_empty() {
                         self.open_connection(proactor, &key)?;
-                    } else if self.dns.get(&key).is_some_and(DnsProgress::is_pending)
-                        || self.live_state(&key).is_some()
-                    {
-                        // Another address family or a pooled connection can
-                        // still serve the waiters, which stay queued.
+                    } else if let Some(progress) = self.dns.get_mut(&key) {
+                        // The last family may still supply another candidate.
+                        progress.connect_error = Some(errno);
+                    } else if let Some(ready) = self.live_state(&key) {
+                        self.pool.set_state(&key, ready);
                     } else {
                         self.fail_origin(&key, Error::Io(std::io::Error::from_raw_os_error(errno)));
                     }
@@ -692,41 +756,5 @@ impl HttpClient {
             let mut ctx = self.inbox.context();
             callback(&mut ctx, id, Err(error));
         }
-    }
-
-    fn arm_timer(
-        &mut self,
-        proactor: &mut Proactor,
-        delay: Duration,
-        kind: TimerKind,
-        on_expire: Option<TimerCallback>,
-    ) -> std::result::Result<(), (Error, Option<TimerCallback>)> {
-        if self.shutting_down {
-            return Err((Error::ConnectionClosed, on_expire));
-        }
-        let timeout = match Timeout::new(delay) {
-            Ok(timeout) => Box::new(timeout),
-            Err(error) => return Err((Error::Uring(error), on_expire)),
-        };
-        let token = next_token();
-        let id = match operation_id(self.config.net_subsystem, token) {
-            Ok(id) => id,
-            Err(error) => return Err((error, on_expire)),
-        };
-        // SAFETY: The boxed timespec is retained in `self.timers` until its final
-        // timeout CQE, and boxing keeps its address stable while the map moves.
-        if let Err(error) = proactor.prepare_sqe_with(id, |sqe| unsafe { timeout.prepare(sqe) }) {
-            return Err((Error::Uring(error), on_expire));
-        }
-        self.ops.insert(token, OpKind::Timer(token));
-        self.timers.insert(
-            token,
-            TimerEntry {
-                kind,
-                _timeout: timeout,
-                on_expire,
-            },
-        );
-        Ok(())
     }
 }

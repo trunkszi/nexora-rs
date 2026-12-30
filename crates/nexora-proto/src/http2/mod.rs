@@ -11,7 +11,7 @@ pub use connection::{Http2Config, Http2Connection, Http2Event, Http2Role};
 pub use frame::{
     CLIENT_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, Http2Frame,
     Http2FrameHeader, Http2FrameType, Http2Settings, MAX_FLOW_CONTROL_WINDOW, decode_frame,
-    encode_frame,
+    decode_frame_header, encode_frame,
 };
 pub use hpack::{HpackDecoder, HpackEncoder};
 pub use huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
@@ -58,7 +58,7 @@ fn validate_headers(fields: &[(String, String)], role: Http2Role, trailers: bool
     let mut regular = false;
     let mut pseudo = BTreeMap::new();
     for (name, value) in fields {
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_uppercase()) || value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) || value.starts_with([' ', '\t']) || value.ends_with([' ', '\t']) {
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_uppercase()) || !crate::scan::all_bytes(value.as_bytes(), crate::scan::is_field_value) || value.starts_with([' ', '\t']) || value.ends_with([' ', '\t']) {
             return Err(invalid());
         }
         if name.starts_with(':') {
@@ -95,6 +95,10 @@ fn validate_headers(fields: &[(String, String)], role: Http2Role, trailers: bool
             fields.iter().find(|(name, _)| name == "host").map(|(_, value)| value.as_str())
         }).ok_or_else(invalid)?;
         crate::uri::validate_authority(authority).map_err(|_| invalid())?;
+        // Routing on one name while a later hop reads the other allows request smuggling.
+        if fields.iter().any(|(name, value)| name == "host" && !value.eq_ignore_ascii_case(authority)) {
+            return Err(invalid());
+        }
         if method == "CONNECT" && (!authority.contains(':') || authority.ends_with(']')) {
             return Err(invalid());
         }
@@ -110,16 +114,6 @@ fn validate_headers(fields: &[(String, String)], role: Http2Role, trailers: bool
         return Err(invalid());
     }
     Ok(())
-}
-
-#[rustfmt::skip]
-#[inline]
-fn explicit_push_enabled(bytes: &[u8]) -> bool {
-    if bytes.len() < 9 || bytes[3] != 4 || bytes[4] & 1 != 0 {
-        return false;
-    }
-    let length = (usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]);
-    bytes.get(9..9 + length).is_some_and(|payload| payload.as_chunks::<6>().0.iter().any(|item| item[0..2] == [0, 2] && item[2..6] == [0, 0, 0, 1]))
 }
 
 #[cfg(test)]

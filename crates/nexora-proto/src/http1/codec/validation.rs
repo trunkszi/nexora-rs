@@ -10,9 +10,9 @@ pub(super) fn validate_chunk_extensions(extension: &str) -> Result<()> {
         if name_len == 0 {
             return Err(chunk_error("invalid extension name"));
         }
-        remaining = trim_ows(&remaining[name_len..]);
-        if remaining.first() == Some(&b'=') {
-            remaining = trim_ows(&remaining[1..]);
+        remaining = &remaining[name_len..];
+        if let Some(value) = trim_ows(remaining).strip_prefix(b"=") {
+            remaining = trim_ows(value);
             if remaining.first() == Some(&b'"') {
                 remaining = &remaining[1..];
                 loop {
@@ -43,14 +43,14 @@ pub(super) fn validate_chunk_extensions(extension: &str) -> Result<()> {
                 remaining = &remaining[value_len..];
             }
         }
-        remaining = trim_ows(remaining);
         if remaining.is_empty() {
             return Ok(());
         }
-        if remaining.first() != Some(&b';') {
+        // Whitespace must lead to another extension; it cannot end the line.
+        let Some(next) = trim_ows(remaining).strip_prefix(b";") else {
             return Err(chunk_error("invalid extension separator"));
-        }
-        remaining = &remaining[1..];
+        };
+        remaining = next;
     }
 }
 

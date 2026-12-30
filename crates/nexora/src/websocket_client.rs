@@ -1,12 +1,13 @@
 //! Client-side RFC 6455 driver: DNS, TCP, TLS, HTTP upgrade, and message framing.
 
 mod driver;
+mod establish;
 mod session;
+mod shutdown;
 mod transport;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    hash::{BuildHasher, Hasher},
     net::{IpAddr, SocketAddr},
     os::fd::RawFd,
     rc::Rc,
@@ -15,7 +16,7 @@ use std::{
 
 use cares::{ARecord, AaaaRecord, DnsRecordType, DnsSection, Resolver, options::ResolverOptions};
 use driver::{
-    PeerAddr, close_raw, drain_tls, handshake_seed, invalid, open_socket, operation_id, push_wire,
+    PeerAddr, close_raw, drain_tls, invalid, open_socket, operation_id, push_wire,
     system_servers_csv,
 };
 use liburing::{
@@ -26,7 +27,7 @@ use liburing::{
 use nexora_proto::{
     AlpnProtocol, Bytes, BytesMut, Headers, Http1ClientCodec, Method, ProtoError, TlsClientConfig,
     TlsSession, Uri, WebSocketCloseCode, WebSocketCloseFrame, WebSocketCodec, WebSocketConfig,
-    WebSocketHandshake, WebSocketMessage, WebSocketRole,
+    WebSocketHandshake, WebSocketMessage, WebSocketRole, websocket::generate_client_key,
 };
 use session::{DnsOutcome, Session, SessionPhase};
 
@@ -39,8 +40,10 @@ const RX_BUFFER_SIZE: usize = 64 * 1024;
 /// Ciphertext staging size used while draining TLS output.
 const TLS_CHUNK_SIZE: usize = 16 * 1024;
 const DNS_BRIDGE_CAPACITY: usize = 8;
-/// Retry bound for one TLS write drain.
-const MAX_WRITE_ROUNDS: usize = 64;
+/// Unsent wire bytes above which further plaintext waits for a send completion.
+const WIRE_HIGH_WATER: usize = 256 * 1024;
+/// Longest close-handshake stall before the session is torn down.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -56,6 +59,7 @@ const TAG_CLOSE: u64 = 4;
 const TAG_CANCEL: u64 = 5;
 const TAG_CONNECT_TIMEOUT: u64 = 6;
 const TAG_PING_TIMEOUT: u64 = 7;
+const TAG_CLOSE_TIMEOUT: u64 = 8;
 /// Callback fired once when a connection opens or fails before opening.
 type OpenCallback = Box<dyn FnOnce(&mut ClientContext, WebSocketSessionId, Result<()>) + 'static>;
 /// Message and close sink registered for a session.
@@ -65,13 +69,14 @@ type EventCallback =
 /// Client-wide limits for WebSocket connections, DNS, and keepalive.
 #[derive(Debug, Clone)]
 pub struct WebSocketClientConfig {
-    /// Deadline for one TCP connect attempt.
+    /// Deadline for one TCP connect attempt; every resolved address gets its own.
     pub connect_timeout: Duration,
     /// Largest accepted incoming frame payload.
     pub max_frame_size: usize,
     /// Largest reassembled incoming message.
     pub max_message_size: usize,
-    /// TLS policy for `wss` URLs; its ALPN list must offer `http/1.1`.
+    /// TLS policy for `wss` URLs. Its ALPN list is ignored: sessions offer only
+    /// `http/1.1`, because the upgrade does not exist in HTTP/2 framing.
     pub tls_config: Option<TlsClientConfig>,
     /// Comma-separated DNS servers; `None` reads the system configuration.
     pub dns_servers_csv: Option<String>,
@@ -171,6 +176,7 @@ impl WebSocketSession {
 pub struct WebSocketClient {
     config: WebSocketClientConfig,
     inbox: SubsystemInbox,
+    retained: Vec<InboxCommand>,
     dns: Resolver,
     sessions: HashMap<WebSocketSessionId, Session>,
     handlers: HashMap<WebSocketSessionId, EventCallback>,
@@ -180,6 +186,8 @@ pub struct WebSocketClient {
     next_lookup: u64,
     next_cancel: u64,
     cancel_owners: HashMap<OperationId, WebSocketSessionId>,
+    close_timeout: Duration,
+    shutting_down: bool,
 }
 
 impl WebSocketClient {
@@ -189,7 +197,7 @@ impl WebSocketClient {
     /// invalid resolver configuration, or a driver that cannot be created.
     /// # Panics
     /// This function does not panic.
-    pub fn new(proactor: &mut Proactor, config: WebSocketClientConfig) -> Result<Self> {
+    pub fn new(proactor: &mut Proactor, mut config: WebSocketClientConfig) -> Result<Self> {
         if config.dns_subsystem == SubsystemId::INTERNAL
             || config.net_subsystem == SubsystemId::INTERNAL
             || config.dns_subsystem == config.net_subsystem
@@ -198,6 +206,9 @@ impl WebSocketClient {
                 "subsystems must be distinct non-internal identifiers",
             ));
         }
+        config.tls_config = config
+            .tls_config
+            .map(|tls| tls.with_alpn(&[AlpnProtocol::Http11]));
         let servers = config
             .dns_servers_csv
             .clone()
@@ -211,6 +222,7 @@ impl WebSocketClient {
         let mut client = Self {
             config,
             inbox: SubsystemInbox::new(),
+            retained: Vec::new(),
             dns,
             sessions: HashMap::new(),
             handlers: HashMap::new(),
@@ -220,11 +232,16 @@ impl WebSocketClient {
             next_lookup: 1,
             next_cancel: 0,
             cancel_owners: HashMap::new(),
+            close_timeout: CLOSE_TIMEOUT,
+            shutting_down: false,
         };
         client.dns.flush(proactor)?;
         Ok(client)
     }
     /// Pins `host:port` to `ips`, taking precedence over resolver answers.
+    ///
+    /// Matching ignores ASCII case and one trailing root dot. Addresses are tried
+    /// in order until one connects; an empty list leaves the host to DNS.
     /// # Panics
     /// This function does not panic.
     ///
@@ -235,12 +252,16 @@ impl WebSocketClient {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect();
-        self.static_hosts.insert((host.into(), port), addrs);
+        self.static_hosts
+            .insert((normalized_host(&host.into()), port), addrs);
     }
     /// Starts an RFC 6455 upgrade; `on_open` fires exactly once with the result.
+    ///
+    /// Every resolved address is tried before the attempt fails.
     /// # Errors
     /// Returns an error for a malformed or non-WebSocket URL, a `wss` URL
-    /// without a TLS configuration, or a DNS query that cannot be submitted.
+    /// without a TLS configuration, a DNS query that cannot be submitted,
+    /// unavailable nonce entropy, or a client that is shutting down.
     /// On `Err` no session exists and `on_open` is dropped without being called;
     /// every later failure reaches it exactly once.
     /// # Panics
@@ -255,6 +276,9 @@ impl WebSocketClient {
     where
         F: FnOnce(&mut ClientContext, WebSocketSessionId, Result<()>) + 'static,
     {
+        if self.shutting_down {
+            return Err(Error::ConnectionClosed);
+        }
         let uri = Uri::parse(url).map_err(|error| Error::InvalidUri(error.to_string()))?;
         if !uri.scheme().is_websocket() {
             return Err(Error::InvalidUri(String::from(
@@ -264,31 +288,25 @@ impl WebSocketClient {
         if uri.scheme().is_tls() && self.config.tls_config.is_none() {
             return Err(invalid("a wss URL requires a TLS client configuration"));
         }
+        let key = String::from_utf8_lossy(&generate_client_key()?).into_owned();
         let id = self.inbox.next_websocket_session_id();
         let (host, port) = (uri.host().to_owned(), uri.port());
-        let key = WebSocketHandshake::generate_key(handshake_seed(id));
         let mut session = Session::new(id, uri, &self.config, extra, key, Box::new(on_open));
-        let addr = match self.static_hosts.get(&(host.clone(), port)) {
-            Some(addrs) => addrs.first().copied(),
+        session.addrs = match self.static_hosts.get(&(normalized_host(&host), port)) {
+            Some(addrs) => addrs.iter().copied().collect(),
             None => host
                 .parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, port)),
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
         };
-        if let Some(addr) = addr {
-            session.state.set_phase(SessionPhase::Connecting);
-            self.sessions.insert(id, session);
-            if let Err(error) = self.begin_connect(proactor, id, addr) {
-                drop(self.sessions.remove(&id));
-                return Err(error);
-            }
-            return Ok(id);
+        // On error the session is dropped before any operation references it.
+        if session.addrs.is_empty() {
+            self.start_dns(proactor, &mut session, &host, port)?;
+        } else {
+            self.stage_connect(&mut session, proactor)?;
         }
         self.sessions.insert(id, session);
-        if let Err(error) = self.start_dns(proactor, id, &host, port) {
-            drop(self.sessions.remove(&id));
-            return Err(error);
-        }
         Ok(id)
     }
     /// Registers the message and close sink for a session.
@@ -362,7 +380,11 @@ impl WebSocketClient {
     ) -> Result<()> {
         self.send_message(proactor, session, WebSocketMessage::Pong(payload.into()))
     }
-    /// Starts the close handshake and tears down after the frame leaves the wire.
+    /// Starts the close handshake and keeps receiving until the peer answers.
+    ///
+    /// Messages the peer sent before it saw the close are still delivered. The
+    /// session then reports [`WebSocketEvent::Close`] with the peer's frame, or
+    /// with `None` when the peer disconnects or stalls for five seconds.
     /// # Errors
     /// Returns an error when the session is unknown or the frame cannot be encoded.
     /// # Panics
@@ -402,7 +424,7 @@ impl WebSocketClient {
         peer: &mut D,
     ) -> Result<usize> {
         let mut processed = self.drain_inbox();
-        processed += self.apply_dns(proactor)?;
+        processed += self.apply_dns();
         self.pump(proactor)?;
         self.dns.flush(proactor)?;
         let mut failure: Option<Error> = None;
@@ -497,17 +519,49 @@ impl WebSocketClient {
         }
         applied
     }
+    fn apply_staged(
+        session: &mut Session,
+        message: WebSocketMessage,
+    ) -> std::result::Result<(), ProtoError> {
+        if session.state.phase() == SessionPhase::Open {
+            let closing = matches!(message, WebSocketMessage::Close(_));
+            session.queue_message(message)?;
+            if closing {
+                session.state.set_phase(SessionPhase::CloseWait);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_session(&mut self, session: &mut Session) {
+        // Keep sibling commands out of later callbacks' scans in this read.
+        while let Some(command) = self.inbox.pop() {
+            let message = match command {
+                InboxCommand::WebSocketSend {
+                    session_id,
+                    message,
+                } if session_id == session.id => message,
+                InboxCommand::WebSocketClose { session_id, close } if session_id == session.id => {
+                    WebSocketMessage::Close(close)
+                }
+                other => {
+                    self.retained.push(other);
+                    continue;
+                }
+            };
+            if let Err(error) = Self::apply_staged(session, message) {
+                self.fail(session, Error::Proto(error));
+                break;
+            }
+        }
+    }
+
     fn queue_message(&mut self, session: WebSocketSessionId, message: WebSocketMessage) {
         let Some(mut owned) = self.sessions.remove(&session) else {
             return;
         };
-        if owned.state.phase() == SessionPhase::Open {
-            let closing = matches!(message, WebSocketMessage::Close(_));
-            if let Err(error) = owned.queue_message(message) {
-                self.fail(&mut owned, Error::Proto(error));
-            } else if closing {
-                owned.state.set_phase(SessionPhase::CloseFlush);
-            }
+        if let Err(error) = Self::apply_staged(&mut owned, message) {
+            self.fail(&mut owned, Error::Proto(error));
         }
         self.sessions.insert(session, owned);
     }
@@ -520,9 +574,8 @@ impl WebSocketClient {
         // abort the reply frame that is about to be queued.
         if !owned.state.phase().is_teardown() && !owned.state.phase().is_closing() {
             if owned.state.phase() == SessionPhase::Open {
-                match owned.queue_message(WebSocketMessage::Close(close)) {
-                    Ok(()) => owned.state.set_phase(SessionPhase::CloseFlush),
-                    Err(error) => self.fail(&mut owned, Error::Proto(error)),
+                if let Err(error) = Self::apply_staged(&mut owned, WebSocketMessage::Close(close)) {
+                    self.fail(&mut owned, Error::Proto(error));
                 }
             } else {
                 // Closing before the upgrade completes cancels the attempt.
@@ -531,128 +584,11 @@ impl WebSocketClient {
         }
         self.sessions.insert(session, owned);
     }
-    fn start_dns(
-        &mut self,
-        proactor: &mut Proactor,
-        id: WebSocketSessionId,
-        host: &str,
-        port: u16,
-    ) -> Result<()> {
-        let lookup = self.next_lookup;
-        self.next_lookup = self.next_lookup.wrapping_add(1);
-        self.dns_waiters.insert(lookup, id);
-        if let Some(owned) = self.sessions.get_mut(&id) {
-            owned.lookup = Some(lookup);
-            owned.state.set_dns_left(2);
-        }
-        let mut handles = Vec::with_capacity(2);
-        for record_type in [DnsRecordType::A, DnsRecordType::AAAA] {
-            let outcomes = Rc::clone(&self.dns_outcomes);
-            let submitted = self
-                .dns
-                .submit_query(host, record_type, move |_ctx, outcome| {
-                    let mut addrs = Vec::new();
-                    if let Some(record) = outcome.record.as_ref() {
-                        addrs.extend(
-                            record
-                                .records::<ARecord>(DnsSection::Answer)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|a| SocketAddr::new(IpAddr::V4(a.address), port)),
-                        );
-                        addrs.extend(
-                            record
-                                .records::<AaaaRecord>(DnsSection::Answer)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|a| SocketAddr::new(IpAddr::V6(a.address), port)),
-                        );
-                    }
-                    let error = if outcome.status.is_success() {
-                        None
-                    } else {
-                        Some(format!("{:?}", outcome.status))
-                    };
-                    if let Ok(mut queue) = outcomes.try_borrow_mut() {
-                        queue.push_back((lookup, addrs, error));
-                    }
-                });
-            match submitted {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    for handle in &handles {
-                        drop(self.dns.cancel_query(*handle));
-                    }
-                    self.dns_waiters.remove(&lookup);
-                    return Err(Error::Dns(error));
-                }
-            }
-        }
-        if let Err(error) = self.dns.flush(proactor) {
-            // The queries are already submitted; leaving them unflushed would
-            // keep the waiter alive after `connect` reports the failure.
-            for handle in &handles {
-                drop(self.dns.cancel_query(*handle));
-            }
-            self.dns_waiters.remove(&lookup);
-            return Err(Error::Dns(error));
-        }
-        Ok(())
-    }
-    fn begin_connect(
-        &mut self,
-        proactor: &mut Proactor,
-        id: WebSocketSessionId,
-        addr: SocketAddr,
-    ) -> Result<()> {
-        let Some(mut owned) = self.sessions.remove(&id) else {
-            return Ok(());
-        };
-        let fd = match open_socket(&addr) {
-            Ok(fd) => fd,
-            Err(error) => {
-                self.sessions.insert(id, owned);
-                return Err(error);
-            }
-        };
-        let peer = Box::new(PeerAddr::new(addr));
-        let (ptr, len) = peer.raw();
-        let op = operation_id(self.config.net_subsystem, TAG_CONNECT, id);
-        if let Err(error) = proactor.prepare_sqe_with(op, |sqe| {
-            // SAFETY: `peer` is boxed in the session and neither moved nor
-            // dropped until this connect's final CQE, so the kernel reads an
-            // initialized `sockaddr`; the descriptor stays open until the
-            // io_uring close staged after every operation completes.
-            unsafe { net::prep_connect(sqe, fd, ptr, len) }
-        }) {
-            close_raw(fd);
-            self.sessions.insert(id, owned);
-            return Err(Error::from(error));
-        }
-        owned.fd = fd;
-        owned.peer = Some(peer);
-        owned.connect_op = Some(op);
-        owned.inflight += 1;
-        owned.state.set_phase(SessionPhase::Connecting);
-        // A missing deadline must not lose the staged connect, so failure to
-        // arm the timer only leaves the session without a connect timeout.
-        if let Ok(timeout) = Timeout::new(self.config.connect_timeout) {
-            let timer_op = operation_id(self.config.net_subsystem, TAG_CONNECT_TIMEOUT, id);
-            let staged = proactor.prepare_sqe_with(timer_op, |sqe| {
-                // SAFETY: The `Timeout` owner stays in `session.timer` until
-                // its own final CQE, including after cancellation, so the
-                // kernel reads live boxed timespec storage.
-                unsafe { timeout.prepare(sqe) }
-            });
-            if staged.is_ok() {
-                owned.timer = Some(timeout);
-                owned.timer_op = Some(timer_op);
-                owned.inflight += 1;
-            }
-        }
-        self.sessions.insert(id, owned);
-        Ok(())
-    }
+}
+
+/// Reduces a host to the form shared by pinned entries and URLs.
+fn normalized_host(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
 impl CompletionDispatcher for WebSocketClient {
@@ -698,3 +634,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/websocket_client/lifecycle.rs"]
 mod lifecycle;
+
+#[cfg(test)]
+#[path = "../tests/websocket_client/peer_scenarios.rs"]
+mod peer_scenarios;

@@ -3,6 +3,13 @@
 use super::*;
 
 impl OriginPool {
+    pub(crate) fn queued_requests(&self) -> Vec<RequestId> {
+        self.origins
+            .values()
+            .flat_map(|entry| entry.waiters.iter().copied())
+            .collect()
+    }
+
     /// Creates an empty pool with the given limits.
     ///
     /// # Errors

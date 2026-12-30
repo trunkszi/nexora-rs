@@ -1,0 +1,47 @@
+{
+  "dns_pool_gateway_resilience": {
+    "requirements": {"commands": {}, "images": [], "corpora": {}},
+    "parameters": {
+      "dns_transports": ["udp", "tcp"],
+      "dns_records": ["A", "AAAA"],
+      "dns_scenarios": [
+        "a_and_aaaa", "truncated_udp_to_tcp", "late_a", "late_aaaa", "dead_first_address", "ttl_expiry",
+        "empty_answer", "query_timeout", "query_cancel", "shutdown_with_queries"
+      ],
+      "pool_scenarios": [
+        "saturation", "fifo_waiters", "idle_expiry", "lifetime_expiry", "h2_stream_limit_scale_out", "http2_to_http1"
+      ],
+      "redirect_scenarios": [
+        "https_to_http", "cross_origin_authorization", "cross_origin_proxy_authorization", "cross_origin_cookie",
+        "see_other_post", "see_other_head"
+      ],
+      "bad_peers": [
+        "plain_http_on_tls", "malformed_http1", "malformed_http2", "oversized_http2_body", "connection_reset",
+        "stalled_handshake"
+      ],
+      "responder_scenarios": ["pipelined", "deferred", "dropped", "peer_reset"]
+    },
+    "cases": {
+      "dns_pool_gateway_resilience.dns_dual_stack": {"scenarios": 10, "failures": 0, "fd_delta": 0},
+      "dns_pool_gateway_resilience.origin_pool": {"scenarios": 6, "failures": 0, "origins": {"min": 33}, "fd_delta": 0},
+      "dns_pool_gateway_resilience.redirect_security": {"scenarios": 6, "failures": 0, "exposed_credentials": 0, "followed_downgrades": 0},
+      "dns_pool_gateway_resilience.server_isolation": {
+        "bad_peers": 6,
+        "healthy_requests": {"quick": {"min": 100}, "full": {"min": 1000}},
+        "healthy_failures": 0,
+        "fd_delta": 0
+      },
+      "dns_pool_gateway_resilience.responder_lifecycle": {"scenarios": 4, "failures": 0, "fd_delta": 0}
+    },
+    "negative_controls": {
+      "dns_pool_gateway_resilience.neg_redirect_https_downgrade": {
+        "violation": "https_downgrade_followed",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "dns_pool_gateway_resilience.neg_bad_peer_aborts_server": {
+        "violation": "healthy_peer_dropped",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}

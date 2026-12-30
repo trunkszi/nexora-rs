@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "repo", "suite", "case_id", "mode", "status", "duration_ms", "metrics", "error"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "repo": {"type": "string", "const": "nexora-rs"},
+    "suite": {
+      "type": "string",
+      "enum": [
+        "proto_conformance", "tls_interop", "proactor_dma_chaos", "fuzz_equiv_ub", "dns_pool_gateway_resilience",
+        "bench_soak_tma"
+      ]
+    },
+    "case_id": {"type": "string", "minLength": 1},
+    "mode": {"type": "string", "enum": ["quick", "full"]},
+    "status": {"type": "string", "enum": ["PASS", "FAIL", "NEG_CAUGHT"]},
+    "duration_ms": {"type": "number", "minimum": 0},
+    "metrics": {"type": "object"},
+    "error": {"type": ["string", "null"]}
+  }
+}

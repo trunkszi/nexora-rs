@@ -14,7 +14,9 @@ use super::{
     state::TlsStateWord,
 };
 
-const RECORD_LIMIT: usize = 18_432;
+/// RFC 8446 section 5.2 bounds a protected record at 2^14 + 256 octets. AWS-LC
+/// enforces the smaller plaintext limits, whose size is known only after opening.
+const RECORD_LIMIT: usize = 16_640;
 const WRITE_LIMIT: usize = 16_384;
 const QUEUED_LIMIT: usize = 65_536;
 
@@ -44,11 +46,16 @@ impl TlsSession {
     /// Rejects invalid names, unavailable trust paths and TLS initialization errors.
     pub fn new_client(config: &TlsClientConfig, server_name: &str) -> Result<Self> {
         let ip = server_name.parse::<IpAddr>().is_ok();
-        let dns = server_name.strip_suffix('.').unwrap_or(server_name);
+        // RFC 6066 section 3 names hosts without the root label's trailing dot.
+        let host = match server_name.strip_suffix('.') {
+            Some(relative) if !ip => relative,
+            _ => server_name,
+        };
         if !ip
-            && (dns.is_empty()
-                || dns.len() > 253
-                || !dns.split('.').all(|label| {
+            && (host.is_empty()
+                || host.len() > 253
+                || host.parse::<IpAddr>().is_ok()
+                || !host.split('.').all(|label| {
                     !label.is_empty()
                         && label.len() <= 63
                         && !label.starts_with('-')
@@ -60,7 +67,7 @@ impl TlsSession {
         {
             return Err(error("invalid TLS server name"));
         }
-        let name = CString::new(server_name).map_err(|_| error("invalid TLS server name"))?;
+        let name = CString::new(host).map_err(|_| error("invalid TLS server name"))?;
         let mut session = Self::new(config.context()?, TlsRole::Client)?;
         let mut alpn = Vec::new();
         for protocol in &config.alpn {
@@ -76,7 +83,8 @@ impl TlsSession {
             let params = ffi::SSL_get0_param(ssl);
             ffi::X509_VERIFY_PARAM_set_hostflags(
                 params,
-                ffi::X509_CHECK_FLAG_NEVER_CHECK_SUBJECT as _,
+                (ffi::X509_CHECK_FLAG_NEVER_CHECK_SUBJECT
+                    | ffi::X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS) as _,
             );
             let verified = if ip {
                 ffi::X509_VERIFY_PARAM_set1_ip_asc(params, name.as_ptr())
@@ -157,23 +165,27 @@ impl TlsSession {
     /// Returns the negotiated application protocol, if any.
     #[inline]
     pub fn alpn_protocol(&self) -> Option<AlpnProtocol> {
+        match self.selected_alpn() {
+            b"h2" => Some(AlpnProtocol::Http2),
+            b"http/1.1" => Some(AlpnProtocol::Http11),
+            _ => None,
+        }
+    }
+    fn selected_alpn(&self) -> &[u8] {
         let mut bytes = ptr::null();
         let mut len = 0;
         // SAFETY: SSL returns a borrowed ALPN value that lives through this borrow.
         unsafe {
             ffi::SSL_get0_alpn_selected(self.ssl.as_ptr(), &mut bytes, &mut len);
-            if len == 0 {
-                return None;
+            if bytes.is_null() || len == 0 {
+                return &[];
             }
-            match std::slice::from_raw_parts(bytes, len as usize) {
-                b"h2" => Some(AlpnProtocol::Http2),
-                b"http/1.1" => Some(AlpnProtocol::Http11),
-                _ => None,
-            }
+            std::slice::from_raw_parts(bytes, len as usize)
         }
     }
     /// Accepts all ciphertext and returns currently buffered plaintext bytes.
-    /// Empty input does not indicate EOF. Bytes after a peer close are discarded.
+    /// Empty input does not indicate EOF: use [`Self::feed_eof`].
+    /// Bytes after a peer close are discarded.
     /// # Errors
     /// Returns a TLS error for invalid records, failed authentication or a prior fatal error.
     pub fn feed_ciphertext(&mut self, ciphertext: &[u8]) -> Result<usize> {
@@ -184,6 +196,25 @@ impl TlsSession {
         self.pending_ciphertext.extend_from_slice(ciphertext);
         self.process_pending()?;
         Ok(self.plaintext.len())
+    }
+    /// Reports that the transport will deliver no more ciphertext.
+    /// Succeeds, repeatedly, only after the peer's `close_notify`; plaintext stays
+    /// readable and the local direction stays open. Any other EOF may be an attacker
+    /// truncating the stream, so it is fatal: a caller that wants the plaintext
+    /// received so far must take it with [`Self::read_plaintext`] first.
+    /// # Errors
+    /// Returns a TLS error for a prior fatal error, an unfinished handshake, a partial
+    /// record or a missing `close_notify`.
+    pub fn feed_eof(&mut self) -> Result<()> {
+        self.check_failure()?;
+        self.process_pending()?;
+        if self.state.peer_closed() && self.pending_ciphertext.is_empty() && !self.is_handshaking()
+        {
+            return Ok(());
+        }
+        self.fail(ProtoError::Tls(
+            "TLS stream ended without close_notify".into(),
+        ))
     }
     /// Appends all obtainable plaintext, preserving any existing output prefix.
     /// # Errors
@@ -271,6 +302,17 @@ impl TlsSession {
         self.failure = Some(reason.clone());
         Err(ProtoError::Tls(reason))
     }
+    /// Queues a fatal alert for the peer before failing the session.
+    #[uarch::cold_sink]
+    fn reject<T>(&mut self, alert: i32, reason: &str) -> Result<T> {
+        // SAFETY: SSL is exclusive and copies the alert into its output BIO. It
+        // refuses once close_notify is sent, when no alert may follow anyway.
+        unsafe {
+            ffi::SSL_send_fatal_alert(self.ssl.as_ptr(), alert as u8);
+            ffi::ERR_clear_error();
+        }
+        self.fail(ProtoError::Tls(reason.into()))
+    }
     fn process_pending(&mut self) -> Result<()> {
         self.check_failure()?;
         while self.pending_ciphertext.len() >= 5 {
@@ -279,7 +321,7 @@ impl TlsSession {
                 self.pending_ciphertext[4],
             ]));
             if count > RECORD_LIMIT + 5 {
-                return self.fail(error("oversized TLS record"));
+                return self.reject(ffi::SSL_AD_RECORD_OVERFLOW, "oversized TLS record");
             }
             if self.pending_ciphertext.len() < count {
                 break;
@@ -316,9 +358,20 @@ impl TlsSession {
             if result != 1 && !would_block(status) {
                 return self.fail(error("TLS handshake failed"));
             }
-        }
-        if self.is_handshaking() {
-            return Ok(());
+            if self.is_handshaking() {
+                return Ok(());
+            }
+            // AWS-LC consults the selection callback only when the client offers
+            // ALPN, so an omitted offer must be refused before any data flows.
+            if self.role == TlsRole::Server
+                && self._context.requires_alpn()
+                && self.selected_alpn().is_empty()
+            {
+                return self.reject(
+                    ffi::SSL_AD_NO_APPLICATION_PROTOCOL,
+                    "client omitted ALPN required by the server",
+                );
+            }
         }
         self.flush_plaintext()?;
         self.flush_close_notify()?;
@@ -402,15 +455,19 @@ impl TlsSession {
         {
             return Ok(());
         }
-        // SAFETY: SSL is exclusive. Only the first shutdown sends a notification;
-        // its zero result means the receiving direction remains open.
+        // SAFETY: SSL is exclusive. A blocked shutdown resumes the same notification;
+        // a zero result means it is queued and the receiving direction remains open.
         let (result, status) = unsafe {
             ffi::ERR_clear_error();
             let result = ffi::SSL_shutdown(self.ssl.as_ptr());
             (result, ffi::SSL_get_error(self.ssl.as_ptr(), result))
         };
-        if result < 0 && !would_block(status) {
-            return self.fail(error("TLS close failed"));
+        if result < 0 {
+            return if would_block(status) {
+                Ok(())
+            } else {
+                self.fail(error("TLS close failed"))
+            };
         }
         self.state.set_close_sent(true);
         Ok(())
@@ -419,4 +476,57 @@ impl TlsSession {
 #[inline]
 fn would_block(status: i32) -> bool {
     matches!(status, ffi::SSL_ERROR_WANT_READ | ffi::SSL_ERROR_WANT_WRITE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_close_notify_is_retried_until_sent() -> Result<()> {
+        let alpn = [AlpnProtocol::Http11];
+        let (identity, certificate) = TlsServerConfig::self_signed_for_localhost(&alpn)?;
+        let policy = TlsClientConfig::with_root_certificates(&[certificate], &alpn)?;
+        let mut client = TlsSession::new_client(&policy, "localhost")?;
+        let mut server = TlsSession::new_server(&identity)?;
+        let mut wire = BytesMut::new();
+        for _ in 0..16 {
+            wire.clear();
+            client.take_ciphertext(&mut wire)?;
+            server.feed_ciphertext(&wire)?;
+            wire.clear();
+            server.take_ciphertext(&mut wire)?;
+            client.feed_ciphertext(&wire)?;
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+
+        // A four-byte pipe replaces the unbounded output BIO, so the closure
+        // record cannot be written until the transport side drains it.
+        let (mut inner, mut transport) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: both outputs are writable; SSL takes ownership of the inner end
+        // and the transport end is released below.
+        unsafe {
+            assert_eq!(ffi::BIO_new_bio_pair(&mut inner, 4, &mut transport, 4), 1);
+            ffi::SSL_set0_wbio(client.ssl.as_ptr(), inner);
+        }
+        client.send_close_notify();
+        client.check_failure()?;
+        assert!(!client.state.close_sent());
+        wire.clear();
+        for _ in 0..64 {
+            let mut chunk = [0; 4];
+            // SAFETY: the transport end is live and chunk has the stated length.
+            let count = unsafe { ffi::BIO_read(transport, chunk.as_mut_ptr().cast(), 4) };
+            if count <= 0 {
+                break;
+            }
+            wire.extend_from_slice(&chunk[..count as usize]);
+            client.drive()?;
+        }
+        // SAFETY: the transport end is owned here and released exactly once.
+        unsafe { ffi::BIO_free(transport) };
+        assert!(client.state.close_sent());
+        server.feed_ciphertext(&wire)?;
+        server.feed_eof()
+    }
 }

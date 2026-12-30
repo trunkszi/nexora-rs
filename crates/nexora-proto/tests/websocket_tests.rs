@@ -59,6 +59,21 @@ mod integration_tests {
     }
 
     #[test]
+    fn client_keys_are_fresh_and_accepted_by_a_server() -> Result<()> {
+        let uri = Uri::parse("ws://localhost/")?;
+        let mut seen = Vec::new();
+        for _ in 0..32 {
+            let key = nexora_proto::websocket::generate_client_key()?;
+            assert!(!seen.contains(&key));
+            seen.push(key);
+            let key = String::from_utf8_lossy(&key);
+            let request = WebSocketHandshake::build_upgrade_request(&uri, &key, &Headers::new());
+            assert_eq!(WebSocketHandshake::validate_upgrade_request(&request)?, key);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mandatory_upgrade_fields_override_extra_headers() -> Result<()> {
         let uri = Uri::parse("ws://example.com/stream")?;
         let mut extra = Headers::new();

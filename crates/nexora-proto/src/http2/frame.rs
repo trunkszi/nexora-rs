@@ -10,6 +10,10 @@ pub const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i64 = 65_535;
 pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16_384;
 pub const MAX_FLOW_CONTROL_WINDOW: i64 = 0x7fff_ffff;
+pub(super) const HEADER_SIZE: usize = 9;
+pub(super) const ACK: u8 = 1;
+const PADDED: u8 = 0x08;
+const PRIORITY: u8 = 0x20;
 const MAX_FRAME_SIZE: u32 = 0x00ff_ffff;
 const STREAM_MASK: u32 = 0x7fff_ffff;
 
@@ -186,6 +190,9 @@ pub fn encode_frame(frame: &Http2Frame, out: &mut BytesMut) -> Result<()> {
             // Known type codes carried as raw frames obey the same wire checks.
             validate_raw_send(header, payload.as_ref())?;
             decode_payload(header, payload.as_ref())?;
+            if is_self_dependent(header, payload.as_ref()) {
+                return Err(self_dependency(header.stream_id));
+            }
         }
         _ => {}
     }
@@ -252,19 +259,65 @@ pub fn encode_frame(frame: &Http2Frame, out: &mut BytesMut) -> Result<()> {
 /// # Panics
 /// Does not panic for any input buffer or frame limit.
 pub fn decode_frame(src: &mut BytesMut, max_frame_size: u32) -> Result<Option<Http2Frame>> {
-    let bytes = src.as_slice();
-    if bytes.len() < 9 {
+    let Some(received) = decode_received(src.as_slice(), max_frame_size)? else {
         return Ok(None);
+    };
+    if received.self_dependent {
+        return Err(self_dependency(received.header.stream_id));
     }
-    let header = WireHeader::read(bytes).header();
+    src.advance(HEADER_SIZE + received.header.length as usize);
+    Ok(Some(received.frame))
+}
+
+/// A decoded frame with the wire details that `Http2Frame` does not carry.
+pub(super) struct Received {
+    pub(super) header: Http2FrameHeader,
+    pub(super) frame: Http2Frame,
+    /// HEADERS names its own stream as its dependency. The connection must
+    /// decompress such a block before it can reset the stream.
+    pub(super) self_dependent: bool,
+}
+
+/// Reads the first nine bytes of an HTTP/2 frame without consuming input.
+/// Returns `None` for shorter slices. Clears the reserved stream ID bit,
+/// preserves unknown type codes and leaves frame validation to [`decode_frame`].
+///
+/// # Panics
+/// Does not panic for any input.
+#[hot_inline]
+pub fn decode_frame_header(bytes: &[u8]) -> Option<Http2FrameHeader> {
+    peek_header(bytes)
+}
+
+#[hot_inline]
+pub(super) fn peek_header(bytes: &[u8]) -> Option<Http2FrameHeader> {
+    (bytes.len() >= HEADER_SIZE).then(|| WireHeader::read(bytes).header())
+}
+
+/// Decodes one complete frame without consuming it.
+pub(super) fn decode_received(bytes: &[u8], max_frame_size: u32) -> Result<Option<Received>> {
+    let Some(header) = peek_header(bytes) else {
+        return Ok(None);
+    };
     validate_header(header, max_frame_size.min(MAX_FRAME_SIZE))?;
-    let end = 9 + header.length as usize;
-    if bytes.len() < end {
+    let Some(payload) = bytes.get(HEADER_SIZE..HEADER_SIZE + header.length as usize) else {
         return Ok(None);
+    };
+    Ok(Some(Received {
+        header,
+        frame: decode_payload(header, payload)?,
+        self_dependent: is_self_dependent(header, payload),
+    }))
+}
+
+/// The payload must have passed `decode_payload`, which checks its length.
+#[hot_inline]
+fn is_self_dependent(header: Http2FrameHeader, payload: &[u8]) -> bool {
+    if header.frame_type != Http2FrameType::Headers || header.flags & PRIORITY == 0 {
+        return false;
     }
-    let frame = decode_payload(header, &bytes[9..end])?;
-    src.advance(end);
-    Ok(Some(frame))
+    let offset = usize::from(header.flags & PADDED != 0);
+    read_u32(&payload[offset..]) & STREAM_MASK == header.stream_id
 }
 
 fn validate_raw_send(header: Http2FrameHeader, payload: &[u8]) -> Result<()> {
@@ -444,7 +497,6 @@ fn decode_payload(header: Http2FrameHeader, payload: &[u8]) -> Result<Http2Frame
                 if block.len() < 5 {
                     return Err(frame_size("truncated HEADERS priority fields"));
                 }
-                validate_dependency(stream_id, read_u32(&block[..4]) & STREAM_MASK)?;
                 block = &block[5..];
             }
             Http2Frame::Headers {
@@ -577,11 +629,7 @@ fn validate_dependency(stream_id: u32, dependency: u32) -> Result<()> {
         return Err(protocol("stream dependency exceeds 31 bits"));
     }
     if stream_id == dependency {
-        return Err(stream_error(
-            stream_id,
-            Http2ErrorCode::ProtocolError,
-            "stream cannot depend on itself",
-        ));
+        return Err(self_dependency(stream_id));
     }
     Ok(())
 }
@@ -620,6 +668,15 @@ fn stream_error(stream_id: u32, code: Http2ErrorCode, reason: &str) -> ProtoErro
         code,
         reason: reason.to_owned(),
     }
+}
+
+#[cold_sink]
+fn self_dependency(stream_id: u32) -> ProtoError {
+    stream_error(
+        stream_id,
+        Http2ErrorCode::ProtocolError,
+        "stream cannot depend on itself",
+    )
 }
 
 #[cold_sink]

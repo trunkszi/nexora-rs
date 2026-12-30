@@ -12,23 +12,38 @@ use crate::{
     inbox::{DeferredResponse, InboxCommand},
     proto::{
         AlpnProtocol, Bytes, BytesMut, Http1KeepAlive, Http2Config, Http2Connection,
-        Http2ErrorCode, Http2Event, Http2Role, ProtoError, Request, Response, TlsSession,
-        WebSocketCodec, WebSocketHandshake,
+        Http2ErrorCode, Http2Event, Http2Role, Http2Settings, ProtoError, Request, Response,
+        TlsSession, WebSocketCodec, WebSocketConfig, WebSocketHandshake,
     },
     websocket_server::WebSocketServerSession,
 };
 
 impl<S: HttpService> State<S> {
     pub(super) fn pump_all(&mut self) -> Result<()> {
-        let slots: Vec<usize> = (0..self.conns.len()).collect();
-        for slot in slots {
+        for slot in 0..self.conns.len() {
             self.pump_slot(slot)?;
         }
         Ok(())
     }
 
     pub(super) fn pump_slot(&mut self, slot: usize) -> Result<()> {
+        if self.mode_of(slot) != Mode::Dead && self.pump_protocol(slot).is_err() {
+            // Preserve queued alerts and GOAWAY until the last send completion.
+            self.fail_conn(slot);
+        }
+        Ok(())
+    }
+
+    fn pump_protocol(&mut self, slot: usize) -> Result<()> {
         self.ingest(slot)?;
+        if let Some(conn) = conn_mut(&mut self.conns, slot) {
+            if conn.plain.len() > conn.input_limit {
+                return Err(Error::ConnectionClosed);
+            }
+            if conn.backpressured() {
+                return Ok(());
+            }
+        }
         if self.mode_of(slot) == Mode::Sniff {
             self.classify(slot)?;
         }
@@ -83,9 +98,8 @@ impl<S: HttpService> State<S> {
             return self.decrypt(slot);
         }
         if let Some(conn) = conn_mut(&mut self.conns, slot) {
-            let raw = conn.raw.as_ref().to_vec();
+            conn.plain.extend_from_slice(conn.raw.as_slice());
             conn.raw.clear();
-            conn.plain.extend_from_slice(&raw);
         }
         Ok(())
     }
@@ -97,26 +111,16 @@ impl<S: HttpService> State<S> {
         let Some(mut tls) = conn.sock.take_tls() else {
             return Err(Error::InvalidState(String::from("missing TLS session")));
         };
-        let mut error = None;
-        match tls.feed_ciphertext(conn.raw.as_ref()) {
-            Ok(_available) => conn.raw.clear(),
-            Err(err) => error = Some(Error::from(err)),
-        }
-        if error.is_none()
-            && let Err(err) = tls.read_plaintext(&mut conn.plain)
-        {
-            error = Some(Error::from(err));
-        }
-        if error.is_none()
-            && let Err(err) = tls.take_ciphertext(&mut conn.pending)
-        {
-            error = Some(Error::from(err));
-        }
+        let received = tls.feed_ciphertext(conn.raw.as_ref()).and_then(|_| {
+            conn.raw.clear();
+            tls.read_plaintext(&mut conn.plain)
+        });
+        // Failed handshakes can still produce a fatal alert.
+        let sent = tls.take_ciphertext(&mut conn.pending);
         conn.sock.set_tls(tls);
-        match error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        received?;
+        sent?;
+        Ok(())
     }
 
     pub(super) fn classify(&mut self, slot: usize) -> Result<()> {
@@ -126,7 +130,7 @@ impl<S: HttpService> State<S> {
             };
             let alpn = conn.sock.tls().and_then(TlsSession::alpn_protocol);
             let handshaking = conn.sock.tls().is_some_and(TlsSession::is_handshaking);
-            (alpn, handshaking, conn.plain.as_ref().to_vec())
+            (alpn, handshaking, conn.plain.as_slice())
         };
         if handshaking {
             return Ok(());
@@ -134,7 +138,7 @@ impl<S: HttpService> State<S> {
         let is_http2 = match alpn {
             Some(AlpnProtocol::Http2) => true,
             Some(AlpnProtocol::Http11) => false,
-            None => match preface_decision(&buf) {
+            None => match preface_decision(buf) {
                 Some(value) => value,
                 None => return Ok(()),
             },
@@ -154,25 +158,18 @@ impl<S: HttpService> State<S> {
         let Some(conn) = conn_mut(&mut self.conns, slot) else {
             return Ok(());
         };
-        let mut http2 = Http2Connection::new(
+        conn.http2 = Some(Http2Connection::new(
             Http2Role::Server,
             Http2Config {
                 max_body_size,
-                ..Http2Config::default()
+                local_settings: Http2Settings {
+                    max_header_list_size: u32::try_from(self.config.max_header_list_size)
+                        .unwrap_or(u32::MAX),
+                    max_concurrent_streams: 128,
+                    ..Http2Settings::default()
+                },
             },
-        );
-        if let Err(error) = http2.feed_bytes(&mut conn.plain) {
-            let mut staged = BytesMut::new();
-            http2.take_tx_bytes(&mut staged);
-            let staged = staged.as_ref().to_vec();
-            conn.mode = Mode::Dead;
-            conn.io_state.set_http_close(true);
-            // The codec has not been stored yet. GOAWAY lives only on this
-            // local connection until it is copied into the socket queue.
-            queue_out(conn, &staged)?;
-            return Err(Error::from(error));
-        }
-        conn.http2 = Some(http2);
+        ));
         conn.mode = Mode::Http2;
         Ok(())
     }
@@ -189,7 +186,7 @@ impl<S: HttpService> State<S> {
                 .conns
                 .get(slot)
                 .and_then(|slot| slot.as_ref())
-                .is_some_and(|conn| conn.io_state.http_close());
+                .is_some_and(|conn| conn.io_state.http_close() || conn.backpressured());
             if outstanding > 0 || closing || self.mode_of(slot) != Mode::Http1 {
                 return Ok(());
             }
@@ -251,6 +248,11 @@ impl<S: HttpService> State<S> {
             .and_then(|conn| conn.sock.peer_addr());
         if let Some(conn) = conn_mut(&mut self.conns, slot) {
             conn.mode = Mode::WebSocket;
+            // A frame can span receives. The codec retains fragmented message state.
+            conn.input_limit = WebSocketConfig::default()
+                .max_frame_size
+                .saturating_add(14)
+                .saturating_add(conn.high_water);
             conn.websocket = Some(WebSocketCodec::server_default());
             conn.websocket_id = Some(id);
         }
@@ -259,21 +261,37 @@ impl<S: HttpService> State<S> {
     }
 
     pub(super) fn http2_pump(&mut self, slot: usize) -> Result<()> {
-        let feed_error = {
+        loop {
             let Some(conn) = conn_mut(&mut self.conns, slot) else {
                 return Ok(());
             };
-            match conn.http2.as_mut() {
-                Some(http2) => http2.feed_bytes(&mut conn.plain).err(),
-                None => None,
+            let Some(http2) = conn.http2.as_mut() else {
+                return Ok(());
+            };
+            match http2.feed_bytes(&mut conn.plain) {
+                Ok(()) => break,
+                Err(ProtoError::Http2StreamError { stream_id, .. }) => {
+                    // The codec consumed the frame and queued its RST_STREAM.
+                    // No new receive is needed for frames already in plain.
+                    self.finish_stream(slot, Some(stream_id));
+                    self.pull_http2(slot)?;
+                    if conn_mut(&mut self.conns, slot).is_some_and(|c| c.backpressured()) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
-        };
-        if let Some(error) = feed_error {
-            self.fail_conn(slot);
-            return Err(Error::from(error));
         }
         self.pull_http2(slot)?;
         loop {
+            if conn_mut(&mut self.conns, slot).is_some_and(|c| c.backpressured()) {
+                break;
+            }
+            if let Some(reply) = conn_mut(&mut self.conns, slot).and_then(|c| c.replies.pop_front())
+            {
+                self.apply_response(reply)?;
+                continue;
+            }
             let event =
                 conn_mut(&mut self.conns, slot).and_then(|conn| conn.http2.as_mut()?.poll_event());
             let Some(event) = event else {
@@ -326,6 +344,9 @@ impl<S: HttpService> State<S> {
                 let Some(conn) = conn_mut(&mut self.conns, slot) else {
                     return Ok(());
                 };
+                if conn.backpressured() || conn.io_state.http_close() {
+                    return Ok(());
+                }
                 let Some(codec) = conn.websocket.as_mut() else {
                     return Ok(());
                 };
@@ -358,7 +379,13 @@ impl<S: HttpService> State<S> {
             conn.gates.push((stream, Rc::clone(&gate)));
             conn.outstanding = conn.outstanding.saturating_add(1);
         }
-        let responder = Responder::live(self.inbox.clone(), id, stream, gate);
+        let responder = Responder::live(
+            self.inbox.clone(),
+            id,
+            stream,
+            gate,
+            self.config.max_body_size,
+        );
         let mut ctx = RequestContext {
             peer,
             params: Vec::new(),
@@ -385,10 +412,10 @@ impl<S: HttpService> State<S> {
                     session_id,
                     message,
                 } => {
-                    self.enqueue_websocket(session_id, message)?;
+                    self.apply_websocket(session_id, message);
                 }
                 InboxCommand::WebSocketClose { session_id, close } => {
-                    self.enqueue_websocket(session_id, WebSocketMessage::Close(close))?;
+                    self.apply_websocket(session_id, WebSocketMessage::Close(close));
                 }
                 InboxCommand::Submit(_)
                 | InboxCommand::Cancel(_)
@@ -403,6 +430,22 @@ impl<S: HttpService> State<S> {
         let Some(slot) = self.slot_of_id(deferred.connection_id) else {
             return Ok(());
         };
+        if let Some(conn) = conn_mut(&mut self.conns, slot)
+            && conn.mode == Mode::Http2
+        {
+            // Only live gates can enqueue, at most one reply per admitted stream.
+            if !conn
+                .gates
+                .iter()
+                .any(|(stream, _)| *stream == deferred.stream_id)
+            {
+                return Ok(());
+            }
+            if conn.backpressured() {
+                conn.replies.push_back(deferred);
+                return Ok(());
+            }
+        }
         let stream = deferred.stream_id;
         if self
             .write_response(slot, stream, deferred.response)
@@ -423,7 +466,8 @@ impl<S: HttpService> State<S> {
         mut response: Response,
     ) -> Result<()> {
         let mode = self.mode_of(slot);
-        if self.io_state.shutting_down()
+        if (self.io_state.shutting_down()
+            || conn_mut(&mut self.conns, slot).is_some_and(|c| c.io_state.http_close()))
             && mode == Mode::Http1
             && response.status != StatusCode::SWITCHING_PROTOCOLS
         {
@@ -473,7 +517,7 @@ impl<S: HttpService> State<S> {
             };
             let mut out = BytesMut::new();
             conn.http1.encode_response(response, &mut out)?;
-            out.as_ref().to_vec()
+            out
         };
         let close_after = response
             .headers
@@ -485,7 +529,7 @@ impl<S: HttpService> State<S> {
         if close_after {
             conn.io_state.set_http_close(true);
         }
-        queue_out(conn, &bytes)
+        queue_out(conn, bytes)
     }
 
     pub(super) fn write_status(
@@ -535,12 +579,12 @@ impl<S: HttpService> State<S> {
             }
             let mut tmp = BytesMut::new();
             http2.take_tx_bytes(&mut tmp);
-            tmp.as_ref().to_vec()
+            tmp
         };
         let Some(conn) = conn_mut(&mut self.conns, slot) else {
             return Ok(());
         };
-        queue_out(conn, &bytes)
+        queue_out(conn, bytes)
     }
 
     pub(super) fn open_websocket(
@@ -589,16 +633,16 @@ impl<S: HttpService> State<S> {
             }
         }
         self.websocket = handler;
-        if matches!(message, WebSocketMessage::Close(_))
-            && !session.has_close()
-            && let WebSocketMessage::Close(frame) = message
-        {
-            session.close(frame)?;
-        }
-        if session.has_close()
+        if let WebSocketMessage::Close(frame) = message
             && let Some(conn) = conn_mut(&mut self.conns, slot)
         {
             conn.io_state.set_http_close(true);
+            if conn.close_sent {
+                return Ok(());
+            }
+            if !session.has_close() {
+                session.close(frame)?;
+            }
         }
         self.flush_session(slot, &mut session)
     }
@@ -649,14 +693,35 @@ impl<S: HttpService> State<S> {
                     "connection is not a websocket",
                 )));
             };
+            // Application pushes bypass receive throttling. Reject excess
+            // backlog before mutating the codec so the caller can retry.
+            if conn
+                .outbound
+                .as_ref()
+                .is_some_and(|tail| tail.len() >= WebSocketConfig::default().max_message_size)
+            {
+                return Err(Error::Io(std::io::ErrorKind::WouldBlock.into()));
+            }
             let mut out = BytesMut::new();
             codec.encode_message(message, &mut out)?;
-            out.as_ref().to_vec()
+            if matches!(message, WebSocketMessage::Close(_)) {
+                conn.close_sent = true;
+            }
+            out
         };
         let Some(conn) = conn_mut(&mut self.conns, slot) else {
             return Err(Error::ConnectionClosed);
         };
-        queue_out(conn, &bytes)
+        queue_out(conn, bytes)
+    }
+
+    fn apply_websocket(&mut self, id: WebSocketSessionId, message: WebSocketMessage) {
+        if let Some(slot) = self.slot_of_websocket(id)
+            && let Err(error) = self.encode_websocket(slot, &message)
+        {
+            self.note_websocket_error(slot, &error);
+            self.fail_conn(slot);
+        }
     }
 
     pub(super) fn enqueue_websocket(
@@ -667,12 +732,7 @@ impl<S: HttpService> State<S> {
         let Some(slot) = self.slot_of_websocket(session_id) else {
             return Err(Error::ConnectionClosed);
         };
-        let closing = matches!(message, WebSocketMessage::Close(_));
-        self.encode_websocket(slot, &message)?;
-        if closing && let Some(conn) = conn_mut(&mut self.conns, slot) {
-            conn.io_state.set_http_close(true);
-        }
-        Ok(())
+        self.encode_websocket(slot, &message)
     }
 
     pub(super) fn graceful(&mut self, slot: usize) -> Result<()> {

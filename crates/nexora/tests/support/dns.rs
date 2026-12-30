@@ -60,6 +60,7 @@ pub struct DnsPlan {
     steps: VecDeque<DnsStep>,
     rotate_at: usize,
     ttl: u32,
+    v6_ttl: Option<u32>,
 }
 
 impl DnsPlan {
@@ -136,6 +137,16 @@ impl DnsPlan {
         self
     }
 
+    pub fn with_ttl(mut self, seconds: u32) -> Self {
+        self.ttl = seconds;
+        self
+    }
+
+    pub fn with_v6_ttl(mut self, seconds: u32) -> Self {
+        self.v6_ttl = Some(seconds);
+        self
+    }
+
     fn from_step(step: DnsStep) -> Self {
         let mut steps = VecDeque::new();
         steps.push_back(step);
@@ -143,6 +154,7 @@ impl DnsPlan {
             steps,
             rotate_at: 0,
             ttl: 30,
+            v6_ttl: None,
         }
     }
 }
@@ -516,7 +528,13 @@ fn reply(query: &[u8], tcp: bool, state: &mut DnsState) -> Option<(Duration, Vec
             build_response(query, &[], &[], true, false, plan.ttl)
         }
         DnsAction::Truncate { v4, v6 } | DnsAction::Answer { v4, v6 } => {
-            build_response(query, v4, v6, false, false, plan.ttl)
+            let end = question_end(query)?;
+            let ttl = if query[end - 4..end - 2] == 28u16.to_be_bytes() {
+                plan.v6_ttl.unwrap_or(plan.ttl)
+            } else {
+                plan.ttl
+            };
+            build_response(query, v4, v6, false, false, ttl)
         }
         DnsAction::Rotate { v4 } => {
             if v4.is_empty() {

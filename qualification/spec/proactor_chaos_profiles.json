@@ -1,0 +1,75 @@
+{
+  "proactor_dma_chaos": {
+    "requirements": {"commands": {}, "images": [], "corpora": {}},
+    "parameters": {
+      "ring_modes": ["event_driven", "sqpoll"],
+      "backend": "liburing",
+      "in_flight_events": ["cancel", "timeout", "drop"],
+      "https_body_bytes": [65537, 1048576],
+      "wss_frame_bytes": 4194305
+    },
+    "cases": {
+      "proactor_dma_chaos.shutdown_with": {
+        "modes": 2, "drained": {"min": 1}, "stalls": 0, "fd_delta": 0, "active_timers": 0, "uaf": 0
+      },
+      "proactor_dma_chaos.in_flight_event_driven": {
+        "rounds": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "events": 3,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.in_flight_sqpoll": {
+        "rounds": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "events": 3,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.shared_ring_routes": {
+        "owners": {"min": 2},
+        "completions": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "misrouted_completions": 0,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.large_https_upload": {
+        "uploads": {"min": 4},
+        "largest_body_bytes": {"min": 65537},
+        "corrupted_bodies": 0,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.large_wss_frame": {
+        "frames": {"min": 1},
+        "largest_frame_bytes": {"min": 4194305},
+        "corrupted_frames": 0,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.peer_reset_sigpipe": {
+        "resets": {"quick": {"min": 100}, "full": {"min": 1000}},
+        "sigpipes": 0,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      },
+      "proactor_dma_chaos.read_timeout_keeps_socket": {
+        "timeouts": {"quick": {"min": 10}, "full": {"min": 100}},
+        "destroyed_sockets": 0,
+        "fd_delta": 0,
+        "active_timers": 0,
+        "uaf": 0
+      }
+    },
+    "negative_controls": {
+      "proactor_dma_chaos.neg_uring_fd_or_timer_leak": {
+        "violation": "uring_fd_or_timer_leak_caught",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 2}}
+      }
+    }
+  }
+}

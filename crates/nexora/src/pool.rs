@@ -374,6 +374,7 @@ fn matching_slots(
 }
 
 mod connection;
+pub(crate) mod send;
 #[cfg(test)]
 pub(crate) use connection::stage_close;
-pub(crate) use connection::{close_raw, open_socket, stage_cancel, stage_recv, stage_send};
+pub(crate) use connection::{close_raw, open_socket, stage_recv, stage_send};

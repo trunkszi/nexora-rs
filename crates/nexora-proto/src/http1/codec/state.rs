@@ -1,4 +1,6 @@
 //! Direction guards and the current message's framing share one scalar word.
+use std::collections::VecDeque;
+
 use uarch::prelude::*;
 
 use super::{Framing, Headers, Http1KeepAlive, has_token};
@@ -73,5 +75,40 @@ impl Http1StateWord {
                 .with_flag(Self::HEAD_RESPONSE, head),
         );
         *self = self.patch(patch!(Http1StateWord { PHASE: 2 }));
+    }
+}
+
+/// Pairs responses with pipelined requests so HEAD replies omit their body.
+///
+/// Only HEAD positions are stored; other methods advance the counters alone.
+#[derive(Default)]
+pub(super) struct ResponseOrder {
+    received: u64,
+    answered: u64,
+    heads: VecDeque<u64>,
+}
+
+impl ResponseOrder {
+    #[inline]
+    pub(super) fn receive(&mut self, head: bool) {
+        if head {
+            self.heads.push_back(self.received);
+        }
+        self.received = self.received.wrapping_add(1);
+    }
+    #[inline]
+    pub(super) fn answers_head(&self) -> bool {
+        self.heads.front() == Some(&self.answered)
+    }
+    /// Retires the oldest request. A reply to an undecodable request has none.
+    #[inline]
+    pub(super) fn answer(&mut self) {
+        if self.answered == self.received {
+            return;
+        }
+        if self.answers_head() {
+            self.heads.pop_front();
+        }
+        self.answered = self.answered.wrapping_add(1);
     }
 }

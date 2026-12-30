@@ -4,7 +4,7 @@ use super::*;
 fn nibble_matches_bit_decoder_on_wire() {
     let check = |wire: &[u8]| {
         assert_eq!(
-            decode(wire).map_err(|error| error.to_string()),
+            crate::http2::huffman_decode(wire).map_err(|error| error.to_string()),
             bit_reference(wire).map_err(|error| error.to_string()),
             "wire={wire:x?}"
         );

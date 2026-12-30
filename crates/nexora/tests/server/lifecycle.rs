@@ -213,3 +213,178 @@ fn graceful_shutdown_retires_idle_recv() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn transient_accept_rearms() -> Result<()> {
+    let (mut server, _peer, _) = connected()?;
+    let state = server.state_mut();
+    state.io_state.set_shutting_down(false);
+    for code in [libc::EMFILE, libc::ENFILE, libc::ECONNRESET, libc::EPROTO] {
+        state.io_state.set_accept_on(true);
+        state.on_accept(-code)?;
+        assert!(!state.io_state.accept_on());
+    }
+    assert!(state.on_accept(-libc::EBADF).is_err());
+    Ok(())
+}
+
+#[test]
+fn websocket_ack_does_not_echo_twice() -> Result<()> {
+    use crate::{WebSocketMessage, WebSocketSessionId, proto::WebSocketCodec};
+    let (mut server, _peer, _) = connected()?;
+    let state = server.state_mut();
+    let id = WebSocketSessionId::new(42);
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    conn.mode = crate::server::model::Mode::WebSocket;
+    conn.websocket_id = Some(id);
+    conn.websocket = Some(WebSocketCodec::server_default());
+    server.websocket_close(id, None)?;
+    let state = server.state_mut();
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    assert!(!conn.io_state.http_close());
+    WebSocketCodec::client_default()
+        .encode_message(&WebSocketMessage::Close(None), &mut conn.plain)?;
+    state.websocket_pump(0)?;
+    let conn = state.conns[0].as_ref().ok_or(Error::ConnectionClosed)?;
+    assert_eq!(conn.pending.as_slice(), &[0x88, 0]);
+    assert!(conn.io_state.http_close());
+    Ok(())
+}
+
+#[test]
+fn server_limits_and_rejections() -> Result<()> {
+    for (input, status) in [
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", "500"),
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
+            "413",
+        ),
+        ("GET / HTTP/1.1\r\nBad header\r\n\r\n", "400"),
+    ] {
+        let (mut server, _peer, _) = connected()?;
+        let state = server.state_mut();
+        state.io_state.set_shutting_down(false);
+        state.config.max_body_size = 1;
+        let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+        conn.http1 = crate::proto::Http1ServerCodec::new(crate::proto::Http1ServerConfig {
+            max_header_list_size: 1024,
+            max_body_size: 1,
+        });
+        conn.raw.extend_from_slice(input.as_bytes());
+        state.pump_slot(0)?;
+        let conn = state.conns[0].as_ref().ok_or(Error::ConnectionClosed)?;
+        let output = String::from_utf8_lossy(conn.pending.as_slice()).to_ascii_lowercase();
+        assert!(
+            output.starts_with(&format!("http/1.1 {status}")),
+            "{output}"
+        );
+        if status != "500" {
+            assert!(output.contains("connection: close"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_tls_keeps_alert() -> Result<()> {
+    let (mut server, _peer, _) = connected()?;
+    let state = server.state_mut();
+    state.config.tls =
+        Some(crate::TlsServerConfig::self_signed_for_localhost(&[crate::AlpnProtocol::Http11])?.0);
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    conn.raw.extend_from_slice(&[22, 3, 3, 0, 4, 2, 0, 0, 0]);
+    state.pump_all()?;
+    let conn = state.conns[0].as_ref().ok_or(Error::ConnectionClosed)?;
+    assert!(conn.io_state.http_close());
+    assert_eq!(conn.pending.as_slice().first(), Some(&21));
+    Ok(())
+}
+
+#[test]
+fn http2_advertises_limits() -> Result<()> {
+    use crate::proto::http2::{CLIENT_PREFACE, Http2Frame, decode_frame};
+    let (mut server, _peer, _) = connected()?;
+    let state = server.state_mut();
+    state.config.max_header_list_size = 1234;
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    conn.raw.extend_from_slice(CLIENT_PREFACE);
+    state.pump_slot(0)?;
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    let Some(Http2Frame::Settings { settings, .. }) = decode_frame(&mut conn.pending, 16384)?
+    else {
+        return Err(Error::ConnectionClosed);
+    };
+    assert_eq!(settings.max_header_list_size, 1234);
+    assert_eq!(settings.max_concurrent_streams, 128);
+    Ok(())
+}
+
+#[test]
+fn stalled_writes_pause_pipelining() -> Result<()> {
+    use crate::server::net::want_recv;
+    let (mut server, _peer, _) = connected()?;
+    let state = server.state_mut();
+    state.io_state.set_shutting_down(false);
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    conn.raw
+        .extend_from_slice(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(400).as_slice());
+    state.pump_slot(0)?;
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    assert!(!want_recv(conn, false));
+    assert!(!conn.plain.is_empty());
+    assert_eq!(conn.pending.len(), state.config.io_buffer_size);
+    let remaining = conn.plain.len();
+    for _ in 0..20 {
+        state.pump_all()?;
+    }
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    assert_eq!(conn.plain.len(), remaining);
+    assert_eq!(conn.pending.len(), conn.high_water);
+    conn.sock.begin_op()?;
+    conn.inflight_tx = conn.pending.len();
+    conn.io_state.set_send_on(true);
+    state.on_send(0, state.config.io_buffer_size as i32)?;
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    assert!(conn.plain.len() < remaining);
+    Ok(())
+}
+
+#[test]
+fn stalled_socket_bounds_websocket_output() -> Result<()> {
+    use crate::{
+        WebSocketMessage, WebSocketSessionId,
+        proto::{Bytes, WebSocketCodec},
+    };
+    let (mut server, _peer, _) = connected()?;
+    let id = WebSocketSessionId::new(41);
+    let conn = server.state_mut().conns[0]
+        .as_mut()
+        .ok_or(Error::ConnectionClosed)?;
+    conn.mode = crate::server::model::Mode::WebSocket;
+    conn.websocket_id = Some(id);
+    conn.websocket = Some(WebSocketCodec::server_default());
+    let message = WebSocketMessage::Binary(Bytes::copy_from_slice(&vec![3; 200 * 1024]));
+    server.websocket_send(id, message.clone())?;
+    let conn = server.state().conns[0]
+        .as_ref()
+        .ok_or(Error::ConnectionClosed)?;
+    assert!(conn.pending.len() <= conn.high_water);
+    assert!(!crate::server::net::want_recv(conn, false));
+    let mut paused = false;
+    for _ in 0..100 {
+        match server.websocket_send(id, message.clone()) {
+            Ok(()) => {}
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                paused = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    assert!(paused);
+    let state = server.state_mut();
+    let conn = state.conns[0].as_mut().ok_or(Error::ConnectionClosed)?;
+    assert!(conn.pending.len() <= conn.high_water);
+    assert!(!conn.io_state.http_close());
+    Ok(())
+}

@@ -23,6 +23,44 @@ use crate::{
     proto::TlsSession,
 };
 
+pub(crate) fn enable_tcp_nodelay(fd: RawFd) -> Result<()> {
+    let enabled: libc::c_int = 1;
+    // SAFETY: The caller owns the socket and the integer remains live for this call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn tcp_nodelay(fd: RawFd) -> Result<bool> {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: The kernel receives writable storage for one integer and its length.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::Io(std::io::Error::last_os_error()));
+    }
+    Ok(value != 0)
+}
+
 /// Lifecycle state of an [`IoUringSocket`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketState {

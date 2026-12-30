@@ -99,7 +99,8 @@ impl<S: HttpService> HttpServer<S> {
     /// This method applies its inbox and stages I/O without harvesting the ring.
     ///
     /// # Errors
-    /// Returns a protocol, socket-state, or submission error.
+    /// Returns a listener, socket-state, or submission error. Peer protocol failures are local to
+    /// their connection.
     ///
     /// # Panics
     /// This function does not panic.
@@ -120,7 +121,8 @@ impl<S: HttpService> HttpServer<S> {
     ///
     /// # Errors
     /// Returns [`Error::ConnectionClosed`] when `session_id` is unknown, or a
-    /// codec error when the session can no longer send.
+    /// codec error when the session can no longer send. A full output queue returns an I/O error
+    /// with `WouldBlock`.
     ///
     /// # Panics
     /// This function does not panic.
@@ -132,11 +134,12 @@ impl<S: HttpService> HttpServer<S> {
         self.state_mut().enqueue_websocket(session_id, message)
     }
 
-    /// Queues a WebSocket close and finishes the connection after it is written.
+    /// Queues a WebSocket close and waits for the peer acknowledgement.
     ///
     /// # Errors
     /// Returns [`Error::ConnectionClosed`] when `session_id` is unknown, or a
-    /// codec error when the close frame cannot be encoded.
+    /// codec error when the close frame cannot be encoded. A full output queue returns an I/O error
+    /// with `WouldBlock`.
     ///
     /// # Panics
     /// This function does not panic.

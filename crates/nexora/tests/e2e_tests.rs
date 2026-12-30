@@ -178,7 +178,11 @@ fn e2e_01_http1_keepalive_https() -> TestResult {
         &mut ring,
         |ring| {
             secure.drive(ring)?;
-            secure_client.drive_with(ring, &mut secure)?;
+            let mut prior = nexora::CompletionRoutes::new(&mut client, &mut server);
+            secure_client.drive_with(
+                ring,
+                &mut nexora::CompletionRoutes::new(&mut secure, &mut prior),
+            )?;
             Ok(slot.calls() > 0)
         },
         Duration::from_secs(3),
@@ -664,7 +668,11 @@ fn e2e_06_tls_mock_dns() -> TestResult {
         &mut ring,
         |ring| {
             clear.drive(ring)?;
-            named_client.drive_with(ring, &mut clear)?;
+            let mut prior = nexora::CompletionRoutes::new(&mut client, &mut server);
+            named_client.drive_with(
+                ring,
+                &mut nexora::CompletionRoutes::new(&mut clear, &mut prior),
+            )?;
             Ok(named.calls() > 0)
         },
         Duration::from_secs(4),
