@@ -1,9 +1,80 @@
 //! Completed HTTP/2 message validation and event construction.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
+/// Fields that steer routing, authentication, or content handling. Consumers
+/// act on them before trailers arrive, so a trailer must not supply them
+/// (RFC 9110, section 6.5.1).
+const HEADER_ONLY: &[&str] = &[
+    "accept",
+    "age",
+    "authentication-info",
+    "authorization",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-location",
+    "content-range",
+    "content-type",
+    "cookie",
+    "date",
+    "expect",
+    "expires",
+    "forwarded",
+    "host",
+    "location",
+    "max-forwards",
+    "origin",
+    "pragma",
+    "proxy-authenticate",
+    "proxy-authentication-info",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "retry-after",
+    "set-cookie",
+    "strict-transport-security",
+    "te",
+    "trailer",
+    "vary",
+    "via",
+    "warning",
+    "www-authenticate",
+    "x-real-ip",
+];
+
+/// Appends the trailers that cannot replace or extend a header field.
+fn append_trailers(
+    headers: &mut Headers,
+    fields: &[(String, String)],
+    trailers: Vec<(String, String)>,
+) {
+    if trailers.is_empty() {
+        return;
+    }
+    let present: BTreeSet<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, value) in trailers {
+        let header_only = HEADER_ONLY.contains(&name.as_str())
+            || ["access-control-", "if-", "x-forwarded-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        if !header_only && !present.contains(name.as_str()) {
+            headers.append(name, value);
+        }
+    }
+}
+
 impl Http2Connection {
-    pub(super) fn complete_message(&mut self, id: u32) -> Result<()> {
+    /// Validates and delivers a finished message. Trailers never take part in
+    /// validation, and the ones that could alter header semantics are dropped.
+    pub(super) fn complete_message(
+        &mut self,
+        id: u32,
+        trailers: Vec<(String, String)>,
+    ) -> Result<()> {
         let stream = self.streams.get_mut(&id).ok_or_else(|| {
             stream_error(id, Http2ErrorCode::StreamClosed, "message stream closed")
         })?;
@@ -54,6 +125,7 @@ impl Http2Connection {
                 "message body disagrees with content length or semantics",
             ));
         }
+        append_trailers(&mut headers, fields, trailers);
         let body = Bytes::new();
         let mut event = if self.role == Http2Role::Server {
             let method = Method::parse(pseudo(":method").unwrap_or_default()).map_err(|_| {

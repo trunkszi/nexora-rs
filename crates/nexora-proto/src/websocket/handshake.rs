@@ -28,6 +28,24 @@ fn handshake_ready(method_or_status: bool, version: Version) -> bool {
 
 const ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// Generates a fresh client nonce for `Sec-WebSocket-Key`.
+///
+/// The result is the Base64 text of 16 bytes from the operating system's
+/// random source, as RFC 6455 section 4.1 requires for every connection.
+///
+/// # Errors
+///
+/// Returns a protocol error when the random source is unavailable.
+pub fn generate_client_key() -> Result<[u8; 24]> {
+    let mut nonce = [0; 16];
+    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| protocol("nonce entropy unavailable"))?;
+    let mut key = [0; 24];
+    STANDARD
+        .encode_slice(nonce, &mut key)
+        .map_err(|_| protocol("nonce encoding exceeds its buffer"))?;
+    Ok(key)
+}
+
 /// Constructs and validates HTTP/1.1 WebSocket upgrade handshakes.
 pub struct WebSocketHandshake;
 

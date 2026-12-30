@@ -22,7 +22,6 @@ use crate::{
 impl HttpClient {
     pub(super) fn on_completion(&mut self, completion: Completion) {
         let token = completion.operation_id.payload().raw();
-        let _removed = self.cancelling.remove(&token);
         let Some(kind) = self.ops.remove(&token) else {
             return;
         };
@@ -67,6 +66,7 @@ impl HttpClient {
             return;
         }
         if result < 0 {
+            self.retire_timer(TimerKind::Connect(id));
             if let Some(conn) = self.conns.get_mut(&id) {
                 conn.want_close = true;
             }
@@ -121,12 +121,15 @@ impl HttpClient {
             Some(error) => self.fail_connection(id, error),
             None if ready => self.mark_ready(id),
             None => {
-                self.pool.set_state(&key, OriginState::Handshaking);
+                if self.live_state(&key).is_none() {
+                    self.pool.set_state(&key, OriginState::Handshaking);
+                }
             }
         }
     }
 
     fn mark_ready(&mut self, id: u64) {
+        self.retire_timer(TimerKind::Connect(id));
         if let Some(conn) = self.conns.get(&id) {
             let state = if conn.kind == ConnKind::Http2 {
                 OriginState::ReadyHttp2
@@ -135,6 +138,7 @@ impl HttpClient {
             };
             let key = conn.key.clone();
             self.pool.set_state(&key, state);
+            self.unclaimed_ready.push(id);
         }
     }
 
@@ -144,14 +148,31 @@ impl HttpClient {
         };
         conn.rx_op = None;
         conn.in_flight_ops = conn.in_flight_ops.saturating_sub(1);
-        if result <= 0 {
-            let error = if result == 0 {
-                Error::ConnectionClosed
-            } else {
-                Error::Io(std::io::Error::from_raw_os_error(-result))
-            };
-            self.fail_connection(id, error);
+        if result < 0 {
+            self.fail_connection(id, Error::Io(std::io::Error::from_raw_os_error(-result)));
             return;
+        }
+        if result == 0 {
+            if let Some(tls) = &mut conn.tls
+                && let Err(error) = tls.feed_eof()
+            {
+                return self.fail_connection(id, Error::Proto(error));
+            }
+            let (ConnKind::Http1, Some(request_id)) = (conn.kind, conn.current) else {
+                return self.fail_connection(id, Error::ConnectionClosed);
+            };
+            let Some(entry) = self.requests.get(&request_id) else {
+                return self.fail_connection(id, Error::ConnectionClosed);
+            };
+            return match conn.h1.finish_eof(&mut conn.plain, entry.request.method) {
+                Ok(Some((response, _))) => {
+                    conn.current = None;
+                    self.evict_connection(id);
+                    self.finish(request_id, response);
+                }
+                Ok(None) => self.fail_connection(id, Error::ConnectionClosed),
+                Err(error) => self.fail_connection(id, Error::Proto(error)),
+            };
         }
         let outcome = conn.ingest(result as usize);
         match outcome {
@@ -166,68 +187,41 @@ impl HttpClient {
     }
 
     fn on_send(&mut self, id: u64, result: i32) {
-        let failed;
-        if let Some(conn) = self.conns.get_mut(&id) {
-            conn.send_op = None;
-            conn.in_flight_ops = conn.in_flight_ops.saturating_sub(1);
-            failed = result < 0;
-            if !failed {
-                let sent = (result as usize).min(conn.tx_inflight.len());
-                if sent < conn.tx_inflight.len() {
-                    drop(conn.tx_inflight.split_to(sent));
-                } else {
-                    conn.tx_inflight.clear();
-                }
-            }
-        } else {
-            return;
-        }
-        if failed {
-            self.fail_connection(id, Error::Io(std::io::Error::from_raw_os_error(-result)));
-        }
-    }
-
-    fn on_timer(&mut self, token: u64, result: i32) {
-        let Some(entry) = self.timers.remove(&token) else {
+        let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        if self.shutting_down || result != -libc::ETIME {
+        conn.send_op = None;
+        conn.in_flight_ops = conn.in_flight_ops.saturating_sub(1);
+        if result <= 0 {
+            let errno = if result == 0 { libc::EPIPE } else { -result };
+            self.fail_connection(id, Error::Io(std::io::Error::from_raw_os_error(errno)));
             return;
         }
-        match entry.kind {
-            TimerKind::User(id) => {
-                if let Some(callback) = entry.on_expire {
-                    let mut ctx = self.inbox.context();
-                    callback(&mut ctx, id);
-                }
-            }
-            TimerKind::Request(id) => self.intents.push_back(Intent::Abort(id, Error::Timeout)),
-            TimerKind::Connect(id) => {
-                let establishing = self.conns.get(&id).is_some_and(|conn| {
-                    matches!(conn.kind, ConnKind::Connecting | ConnKind::Handshaking)
-                });
-                if establishing {
-                    self.intents
-                        .push_back(Intent::FailConnection(id, Error::Timeout));
-                }
-            }
+        conn.tx_inflight
+            .advance((result as usize).min(conn.tx_inflight.len()));
+        if let Err(error) = conn.resume_output() {
+            self.fail_connection(id, Error::Proto(error));
         }
     }
 
     fn tls_ready(&mut self, id: u64, alpn: Option<AlpnProtocol>) {
         let http2_settings = http2_config(&self.config);
         let failure = match self.conns.get_mut(&id) {
+            Some(_) if !self.config.prefer_http2 && alpn == Some(AlpnProtocol::Http2) => Some(
+                Error::Proto(ProtoError::Tls("unexpected HTTP/2 ALPN".into())),
+            ),
             Some(conn) if alpn == Some(AlpnProtocol::Http2) => {
                 conn.http2 = Some(Http2Connection::new(Http2Role::Client, http2_settings));
                 conn.kind = ConnKind::Http2;
                 conn.drain_http2().err().map(Error::Proto)
             }
             Some(_)
-                if self
-                    .config
-                    .tls_config
-                    .as_ref()
-                    .is_some_and(|cfg| !cfg.allows_http11()) =>
+                if self.config.prefer_http2
+                    && self
+                        .config
+                        .tls_config
+                        .as_ref()
+                        .is_some_and(|cfg| !cfg.allows_http11()) =>
             {
                 Some(Error::Proto(ProtoError::Tls(String::from(
                     "peer did not negotiate HTTP/2 ALPN",
@@ -247,12 +241,17 @@ impl HttpClient {
     }
 
     fn process(&mut self, id: u64) {
-        let Some((kind, current)) = self.conns.get(&id).map(|conn| (conn.kind, conn.current))
-        else {
+        let Some(conn) = self.conns.get(&id) else {
             return;
         };
+        let kind = conn.kind;
         if kind == ConnKind::Http1 {
-            let Some(request_id) = current else { return };
+            let Some(request_id) = conn.current else {
+                if !conn.plain.is_empty() {
+                    self.evict_connection(id);
+                }
+                return;
+            };
             let method = self
                 .requests
                 .get(&request_id)
@@ -299,7 +298,7 @@ impl HttpClient {
                         }
                         return;
                     }
-                    if keep_alive == Http1KeepAlive::KeepAlive {
+                    if keep_alive == Http1KeepAlive::KeepAlive && trailing == 0 {
                         if let Some(key) = self.conns.get(&id).map(|entry| entry.key.clone()) {
                             self.pool.mark_idle(&key, id, Instant::now());
                         }
@@ -312,28 +311,43 @@ impl HttpClient {
                 Err(error) => self.fail_connection(id, proto_error(error)),
             }
         } else if kind == ConnKind::Http2 {
-            let mut events = Vec::new();
-            let mut failure = None;
-            if let Some(conn) = self.conns.get_mut(&id) {
-                if let Some(http2) = conn.http2.as_mut() {
-                    failure = http2.feed_bytes(&mut conn.plain).err().map(Error::Proto);
-                    if failure.is_none() {
-                        while let Some(event) = http2.poll_event() {
-                            events.push(event);
+            loop {
+                let Some(conn) = self.conns.get_mut(&id) else {
+                    return;
+                };
+                let Some(http2) = conn.http2.as_mut() else {
+                    return;
+                };
+                let result = http2.feed_bytes(&mut conn.plain);
+                if let Err(error) = conn.drain_http2() {
+                    self.fail_connection(id, Error::Proto(error));
+                    return;
+                }
+                while let Some(event) = self
+                    .conns
+                    .get_mut(&id)
+                    .and_then(|c| c.http2.as_mut()?.poll_event())
+                {
+                    self.on_http2_event(id, event);
+                }
+                match result {
+                    Ok(()) => break,
+                    Err(error @ ProtoError::Http2StreamError { stream_id, .. }) => {
+                        if let Some(request) = self
+                            .conns
+                            .get_mut(&id)
+                            .and_then(|c| c.streams.remove(&stream_id))
+                        {
+                            self.complete(request, Err(Error::Proto(error)));
+                            self.release_stream(id);
                         }
+                        // The offending frame was consumed. Process coalesced siblings now.
+                    }
+                    Err(error) => {
+                        self.fail_connection(id, Error::Proto(error));
+                        break;
                     }
                 }
-                if failure.is_none() {
-                    failure = conn.drain_http2().err().map(Error::Proto);
-                }
-            } else {
-                return;
-            }
-            match failure {
-                Some(error) => self.fail_connection(id, error),
-                None => events
-                    .into_iter()
-                    .for_each(|event| self.on_http2_event(id, event)),
             }
         }
     }
@@ -440,12 +454,14 @@ impl HttpClient {
         entry.redirects = entry.redirects.saturating_add(1);
         entry.origin = OriginKey::from_uri(&entry.request.uri);
         entry.phase = Phase::Queued;
+        entry.expansion_attempted = false;
         let origin = entry.origin.clone();
         // The queued pass of the next turn routes the follow-up request.
         self.pool.push_waiter(&origin, id);
     }
 
     pub(super) fn complete(&mut self, id: RequestId, outcome: Result<Response>) {
+        self.retire_timer(TimerKind::Request(id));
         if let Some(entry) = self.requests.remove(&id)
             && let Some(callback) = entry.callback
         {
@@ -455,6 +471,7 @@ impl HttpClient {
     }
 
     pub(super) fn fail_connection(&mut self, id: u64, error: Error) {
+        self.retire_timer(TimerKind::Connect(id));
         let _removed = self.draining.remove(&id);
         let (key, current, streams, establishing) = match self.conns.get_mut(&id) {
             Some(conn) => {
@@ -518,7 +535,7 @@ impl liburing::CompletionDispatcher for HttpClient {
         }
         submissions.claim_completion(completion)?;
         self.on_completion(completion);
-        Ok(())
+        self.cancel_retired(|op| submissions.cancel(op))
     }
 }
 
@@ -541,12 +558,19 @@ pub(super) fn redirect_follow_up(
     location: &str,
 ) -> Option<Request> {
     let uri = previous.uri.resolve_redirect(location).ok()?;
+    if !matches!(
+        uri.scheme(),
+        nexora_proto::Scheme::Http | nexora_proto::Scheme::Https
+    ) || previous.uri.scheme().is_tls() && !uri.scheme().is_tls()
+    {
+        return None;
+    }
     let previous_origin = OriginKey::from_uri(&previous.uri);
     let origin = OriginKey::from_uri(&uri);
     let drop_body =
         status == 303 || (matches!(status, 301 | 302) && previous.method == Method::Post);
     let mut next = Request::new(
-        if drop_body {
+        if drop_body && previous.method != Method::Head {
             Method::Get
         } else {
             previous.method
@@ -561,7 +585,15 @@ pub(super) fn redirect_follow_up(
     let authority = next.uri.authority();
     next.headers.insert("host", authority);
     if drop_body {
-        drop(next.headers.remove("content-length"));
+        for name in [
+            "content-type",
+            "content-encoding",
+            "content-language",
+            "expect",
+            "content-length",
+        ] {
+            drop(next.headers.remove(name));
+        }
         drop(next.headers.remove("transfer-encoding"));
     } else {
         next.body = previous.body.clone();
@@ -569,6 +601,7 @@ pub(super) fn redirect_follow_up(
     if origin != previous_origin {
         // Credentials are scoped to the origin that issued them.
         drop(next.headers.remove("authorization"));
+        drop(next.headers.remove("proxy-authorization"));
         drop(next.headers.remove("cookie"));
     }
     Some(next)
@@ -707,6 +740,42 @@ mod tests {
     fn redirect_rejects_malformed_location() -> Result<()> {
         let request = Request::get("http://a.test/")?;
         assert!(redirect_follow_up(&request, 302, "http://a.test/%zz").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_policy() -> Result<()> {
+        let mut request = Request::post("https://a.test/", Bytes::from_static(b"x"))?;
+        for location in [
+            "http://a.test/",
+            "ws://a.test/",
+            "wss://b.test/",
+            "ftp://b.test/",
+        ] {
+            assert!(redirect_follow_up(&request, 302, location).is_none());
+        }
+        let names = [
+            "content-type",
+            "content-language",
+            "content-encoding",
+            "expect",
+            "proxy-authorization",
+        ];
+        for name in names {
+            request.headers.insert(name, "value");
+        }
+        for status in [301, 302, 303] {
+            let next = redirect_follow_up(&request, status, "//b.test/")
+                .ok_or_else(|| invalid("redirect"))?;
+            for name in names {
+                assert_eq!(next.header(name), None);
+            }
+        }
+        request.method = Method::Head;
+        assert_eq!(
+            redirect_follow_up(&request, 303, "/").map(|r| r.method),
+            Some(Method::Head)
+        );
         Ok(())
     }
 

@@ -1,0 +1,12 @@
+[package]
+name = "rustls-peer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# This program is an interoperability partner and never joins another workspace.
+[workspace]

@@ -60,6 +60,9 @@ pub(super) fn client_context(inbox: &SubsystemInbox) -> ClientContext {
 }
 
 /// Queues wire bytes without moving the buffer a send currently references.
+///
+/// A partial send leaves older bytes in `deferred` with no send in flight, so
+/// new bytes must also wait behind those.
 #[inline]
 pub(super) fn push_wire(
     wire: &mut BytesMut,
@@ -67,7 +70,7 @@ pub(super) fn push_wire(
     in_flight: bool,
     bytes: &[u8],
 ) {
-    if in_flight {
+    if in_flight || !deferred.is_empty() {
         deferred.extend_from_slice(bytes);
     } else {
         wire.extend_from_slice(bytes);
@@ -141,6 +144,10 @@ pub(super) fn open_socket(addr: &SocketAddr) -> Result<RawFd> {
     if fd < 0 {
         return Err(Error::Io(std::io::Error::last_os_error()));
     }
+    if let Err(error) = crate::socket::enable_tcp_nodelay(fd) {
+        close_raw(fd);
+        return Err(error);
+    }
     Ok(fd)
 }
 
@@ -166,13 +173,6 @@ pub(super) fn invalid(reason: &str) -> Error {
     Error::InvalidState(reason.to_owned())
 }
 
-/// Produces a handshake nonce seed from the standard library's OS-seeded hasher.
-pub(super) fn handshake_seed(id: WebSocketSessionId) -> u64 {
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(id.raw());
-    hasher.finish()
-}
-
 /// Reads nameservers from the system resolver configuration.
 pub(super) fn system_servers_csv() -> String {
     const FALLBACK: &str = "127.0.0.1";
@@ -194,4 +194,19 @@ pub(super) fn system_servers_csv() -> String {
     } else {
         servers.join(",")
     }
+}
+
+#[test]
+fn client_tcp_nodelay() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    for addr in [
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    ] {
+        let fd = open_socket(&addr)?;
+        // SAFETY: open_socket transferred a fresh, exclusively owned descriptor.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert!(crate::socket::tcp_nodelay(socket.as_raw_fd())?, "{addr}");
+    }
+    Ok(())
 }

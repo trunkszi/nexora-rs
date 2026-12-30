@@ -132,6 +132,7 @@ enum Sink {
 pub struct Responder {
     sink: Option<Sink>,
     open: bool,
+    max_body_size: usize,
 }
 
 impl Responder {
@@ -140,6 +141,7 @@ impl Responder {
         connection_id: u64,
         stream_id: Option<u32>,
         gate: Rc<Cell<bool>>,
+        max_body_size: usize,
     ) -> Self {
         Self {
             sink: Some(Sink::Live {
@@ -149,6 +151,7 @@ impl Responder {
                 gate,
             }),
             open: true,
+            max_body_size,
         }
     }
 
@@ -170,6 +173,7 @@ impl Responder {
         Self {
             sink: Some(Sink::Test(sink)),
             open,
+            max_body_size: usize::MAX,
         }
     }
 
@@ -237,9 +241,14 @@ impl Drop for Responder {
         let Some(sink) = self.sink.take() else {
             return;
         };
+        let body = b"Internal Server Error";
         let response = Response::text(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Bytes::from_static(b"Internal Server Error"),
+            Bytes::from_static(if body.len() <= self.max_body_size {
+                body
+            } else {
+                b""
+            }),
         );
         match sink {
             Sink::Live {

@@ -73,8 +73,18 @@ pub(super) fn line_end(data: &[u8]) -> Option<usize> {
     find_crlf(data, b"\r\n")
 }
 
+/// Returns the byte offset of the first `\r\n\r\n` in an HTTP/1 message,
+/// or `None` if the delimiter is absent or incomplete.
+///
+/// # Panics
+/// Does not panic for any input.
+#[inline]
+pub fn find_header_end(data: &[u8]) -> Option<usize> {
+    find_crlf(data, b"\r\n\r\n")
+}
+
 pub(super) fn parse_head(data: &[u8], max: usize) -> Result<Option<(&str, Headers, usize)>> {
-    let Some(end) = find_crlf(data, b"\r\n\r\n") else {
+    let Some(end) = find_header_end(data) else {
         check_header_size(data.len(), max)?;
         return Ok(None);
     };
@@ -169,13 +179,14 @@ pub(super) fn framing(headers: &Headers, version: Version) -> Result<Framing> {
         }
         return Ok(Framing::Chunked);
     }
+    // RFC 9110 section 8.6 lets a recipient reject list-valued lengths. Repeated
+    // identical fields stay valid because every line is a single number.
     let mut length = None;
     for value in headers
         .iter()
         .filter(|field| field.name == "content-length")
-        .flat_map(|field| field.value.split(','))
+        .map(|field| field.value.trim_matches([' ', '\t']))
     {
-        let value = value.trim_matches([' ', '\t']);
         if value.is_empty() || !all_bytes(value.as_bytes(), |byte| byte.is_ascii_digit()) {
             return Err(protocol("invalid Content-Length"));
         }
@@ -198,6 +209,27 @@ pub(super) fn append_length(head: &mut String, framing: Framing, size: usize) ->
         Framing::Absent => write!(head, "content-length: {size}\r\n").map_err(format_error),
         _ => Ok(()),
     }
+}
+
+/// Reports whether an absent body needs no explicit zero length.
+///
+/// These methods do not anticipate content, so RFC 9110 section 8.6 asks user
+/// agents not to announce its absence.
+pub(super) fn omits_empty_length(method: Method) -> bool {
+    matches!(
+        method,
+        Method::Get | Method::Head | Method::Options | Method::Connect | Method::Trace
+    )
+}
+
+/// Rejects TRACE content, which RFC 9110 section 9.3.8 forbids.
+pub(super) fn validate_trace(method: Method, framing: Framing, body_size: usize) -> Result<()> {
+    if method == Method::Trace
+        && (body_size != 0 || !matches!(framing, Framing::Absent | Framing::Length(0)))
+    {
+        return Err(protocol("TRACE request must not carry a body"));
+    }
+    Ok(())
 }
 
 pub(super) fn append_message(head: &[u8], body: &[u8], framing: Framing, out: &mut BytesMut) {
@@ -224,19 +256,26 @@ pub(super) fn request_uri(
     if version == Version::Http11 && host.is_none_or(str::is_empty) {
         return Err(missing_host());
     }
-    let host = host.unwrap_or("localhost");
-    validate_authority(host)?;
+    if let Some(host) = host {
+        validate_authority(host)?;
+    }
     if method == Method::Connect {
         if target.bytes().any(|b| b"/@?#".contains(&b)) || !authority_has_port(target) {
             return Err(invalid_uri(target));
         }
-        return Uri::parse(&format!("http://{target}/"));
+        let uri = Uri::parse(&format!("http://{target}/"))?;
+        // Clients may omit the port from Host, which leaves only the name to compare.
+        validate_target_host(&uri, host, host.is_some_and(authority_has_port))?;
+        return Ok(uri);
     }
     if target.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     }) {
-        return Uri::parse(target);
+        let uri = Uri::parse(target)?;
+        validate_target_host(&uri, host, true)?;
+        return Ok(uri);
     }
+    let host = host.unwrap_or("localhost");
     if !target.starts_with('/') && !(target == "*" && method == Method::Options) {
         return Err(invalid_uri(target));
     }
@@ -244,6 +283,32 @@ pub(super) fn request_uri(
         "http://{host}{}",
         if target == "*" { "/*" } else { target }
     ))
+}
+
+/// Requires Host to name the authority already selected by the request target.
+///
+/// Two different names let an intermediary route by one and this server by the
+/// other. Case and an explicit default port are not differences.
+fn validate_target_host(uri: &Uri, host: Option<&str>, compare_port: bool) -> Result<()> {
+    let Some(host) = host else {
+        return Ok(());
+    };
+    let named = Uri::parse(&format!("{}://{host}/", uri.scheme().as_str()))?;
+    if named.host() != uri.host() || (compare_port && named.port() != uri.port()) {
+        return Err(protocol("Host differs from the request target authority"));
+    }
+    Ok(())
+}
+
+/// Reports whether a request asks to leave HTTP for WebSocket framing.
+///
+/// Anything less than the complete RFC 6455 trigger is an ordinary request whose
+/// Upgrade field a server may ignore, so its body must still be framed.
+pub(super) fn requests_websocket(method: Method, version: Version, headers: &Headers) -> bool {
+    method == Method::Get
+        && version == Version::Http11
+        && has_token(headers, "upgrade", "websocket")
+        && has_token(headers, "connection", "upgrade")
 }
 
 pub(super) fn has_token(headers: &Headers, name: &str, token: &str) -> bool {
@@ -258,14 +323,8 @@ pub(super) fn has_token(headers: &Headers, name: &str, token: &str) -> bool {
         })
 }
 
-pub(super) fn validate_upgrade_framing(
-    headers: &Headers,
-    framing: Framing,
-    body_size: usize,
-) -> Result<()> {
-    if has_token(headers, "upgrade", "websocket")
-        && (body_size != 0 || !matches!(framing, Framing::Absent | Framing::Length(0)))
-    {
+pub(super) fn validate_upgrade_framing(framing: Framing, body_size: usize) -> Result<()> {
+    if body_size != 0 || !matches!(framing, Framing::Absent | Framing::Length(0)) {
         return Err(protocol("WebSocket upgrade request must not carry a body"));
     }
     Ok(())
@@ -283,116 +342,21 @@ pub(super) fn persistence(version: Version, headers: &Headers, upgrade: bool) ->
     }
 }
 
-pub(super) fn decode_body(
+/// Extracts a fixed-length body, or `None` until every declared octet arrived.
+pub(super) fn decode_length(
     data: &[u8],
     offset: usize,
-    framing: Framing,
+    length: usize,
     max_body: usize,
-    max_headers: usize,
 ) -> Result<Option<(Bytes, usize)>> {
-    match framing {
-        Framing::Absent => Ok(Some((Bytes::new(), offset))),
-        Framing::Length(length) => {
-            check_body_size(length, max_body)?;
-            let end = offset
-                .checked_add(length)
-                .ok_or_else(|| protocol("message length overflow"))?;
-            if data.len() < end {
-                return Ok(None);
-            }
-            Ok(Some((Bytes::copy_from_slice(&data[offset..end]), end)))
-        }
-        Framing::Chunked => decode_chunked(data, offset, max_body, max_headers),
+    check_body_size(length, max_body)?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| protocol("message length overflow"))?;
+    if data.len() < end {
+        return Ok(None);
     }
-}
-
-pub(super) fn decode_chunked(
-    data: &[u8],
-    mut offset: usize,
-    max_body: usize,
-    max_headers: usize,
-) -> Result<Option<(Bytes, usize)>> {
-    let mut body = Vec::new();
-    let head_size = offset;
-    loop {
-        let Some(end) = line_end(&data[offset..]) else {
-            check_header_size(data.len() - offset, max_headers)?;
-            return Ok(None);
-        };
-        check_header_size(end + 2, max_headers)?;
-        let size_line = std::str::from_utf8(&data[offset..offset + end])
-            .map_err(|_| chunk_error("invalid size line"))?;
-        let (size_text, extension) = size_line
-            .split_once(';')
-            .map_or((size_line, None), |(s, e)| (s, Some(e)));
-        let size_text = size_text.trim_end_matches([' ', '\t']);
-        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(chunk_error("invalid chunk size"));
-        }
-        if let Some(extension) = extension {
-            validate_chunk_extensions(extension)?;
-        }
-        let size =
-            usize::from_str_radix(size_text, 16).map_err(|_| chunk_error("chunk size overflow"))?;
-        let total = body
-            .len()
-            .checked_add(size)
-            .ok_or_else(|| crate::error::body_limit(usize::MAX, max_body))?;
-        check_body_size(total, max_body)?;
-        offset += end + 2;
-        if size == 0 {
-            let mut metadata_size = head_size;
-            loop {
-                let Some(end) = line_end(&data[offset..]) else {
-                    check_header_size(
-                        metadata_size.saturating_add(data.len() - offset),
-                        max_headers,
-                    )?;
-                    return Ok(None);
-                };
-                if end == 0 {
-                    return Ok(Some((Bytes::from(body), offset + 2)));
-                }
-                metadata_size = metadata_size.saturating_add(end + 2);
-                check_header_size(metadata_size, max_headers)?;
-                let line = std::str::from_utf8(&data[offset..offset + end])
-                    .map_err(|_| chunk_error("invalid trailer text"))?;
-                let (name, _) = parse_field(line)?;
-                if [
-                    "content-length",
-                    "transfer-encoding",
-                    "host",
-                    "connection",
-                    "upgrade",
-                ]
-                .iter()
-                .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
-                {
-                    return Err(chunk_error("forbidden framing trailer"));
-                }
-                offset += end + 2;
-            }
-        }
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| chunk_error("chunk length overflow"))?;
-        let after = end
-            .checked_add(2)
-            .ok_or_else(|| chunk_error("chunk length overflow"))?;
-        if data.len() < after {
-            return Ok(None);
-        }
-        if &data[end..after] != b"\r\n" {
-            return Err(chunk_error("missing chunk data terminator"));
-        }
-        body.extend_from_slice(&data[offset..end]);
-        offset = after;
-    }
-}
-
-#[cold_sink]
-pub(super) fn chunk_error(message: &str) -> ProtoError {
-    ProtoError::InvalidChunkedEncoding(message.into())
+    Ok(Some((Bytes::copy_from_slice(&data[offset..end]), end)))
 }
 
 pub(super) fn validate_status_framing(status: StatusCode, framing: Framing) -> Result<()> {

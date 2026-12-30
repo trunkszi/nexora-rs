@@ -1,0 +1,69 @@
+[package]
+name = "nexora-fuzz"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# The sanitizer build keeps its own dependency graph and lock file.
+[workspace]
+
+[dependencies]
+nexora-qualification = { path = ".." }
+libfuzzer-sys = { version = "0.4", default-features = false, features = ["link_libfuzzer"] }
+mimalloc = { version = "0.1", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+debug = true
+
+[[bin]]
+name = "fuzz_http1"
+path = "fuzz_targets/fuzz_http1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hpack"
+path = "fuzz_targets/fuzz_hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h2_connection"
+path = "fuzz_targets/fuzz_h2_connection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ws_codec"
+path = "fuzz_targets/fuzz_ws_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tls_session"
+path = "fuzz_targets/fuzz_tls_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_uri_headers"
+path = "fuzz_targets/fuzz_uri_headers.rs"
+test = false
+doc = false
+bench = false

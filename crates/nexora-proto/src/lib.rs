@@ -15,11 +15,11 @@ pub use error::{Http2ErrorCode, ProtoError, Result};
 pub use headers::{HeaderField, HeaderMapExt, Headers};
 pub use http1::{
     Http1ClientCodec, Http1ClientConfig, Http1Event, Http1KeepAlive, Http1ServerCodec,
-    Http1ServerConfig, Method, Request, Response, StatusCode, Version,
+    Http1ServerConfig, Method, Request, Response, StatusCode, Version, find_header_end,
 };
 pub use http2::{
     HpackDecoder, HpackEncoder, Http2Config, Http2Connection, Http2Event, Http2Frame,
-    Http2FrameHeader, Http2FrameType, Http2Role, Http2Settings,
+    Http2FrameHeader, Http2FrameType, Http2Role, Http2Settings, decode_frame_header,
 };
 pub use tls::{AlpnProtocol, TlsClientConfig, TlsRole, TlsServerConfig, TlsSession};
 pub use uri::{Scheme, Uri};

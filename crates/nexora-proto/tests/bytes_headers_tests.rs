@@ -155,7 +155,7 @@ fn lifecycle_tests_header_clear_and_reuse_does_not_restore_old_values() -> Resul
 fn scenario_tests_content_length_duplicate_validation() -> Result<()> {
     let mut headers = Headers::new();
     assert_eq!(headers.content_length()?, None);
-    headers.append("Content-Length", " 5,\t005 ");
+    headers.append("Content-Length", " 005\t");
     headers.append("CONTENT-LENGTH", "5");
     assert_eq!(headers.content_length()?, Some(5));
     headers.append("content-length", "6");
@@ -169,6 +169,7 @@ fn scenario_tests_content_length_duplicate_validation() -> Result<()> {
         "1 2",
         "1,",
         ",1",
+        "3, 3",
         "1\n",
         "1\r\n",
         "99999999999999999999999999999999999999",

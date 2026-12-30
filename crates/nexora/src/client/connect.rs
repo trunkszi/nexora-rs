@@ -17,7 +17,7 @@ assert_layout!(ConnectStateWord, size = 4, align = 4);
 use liburing::Proactor;
 use nexora_proto::{Http2Config, Http2Connection, Http2Role, Http2Settings};
 
-use super::{ClientConfig, HttpClient, TimerKind};
+use super::{ClientConfig, HttpClient, Intent, TimerKind};
 use crate::{
     error::{Error, Result},
     inbox::{AddressFamily, DnsResolution},
@@ -52,6 +52,8 @@ pub(super) struct DnsStep {
 pub(super) struct DnsProgress {
     state: ConnectStateWord,
     failure: Option<String>,
+    pub(super) connect_error: Option<i32>,
+    refresh: Option<AddressFamily>,
 }
 
 impl DnsProgress {
@@ -60,6 +62,8 @@ impl DnsProgress {
         Self {
             state: ConnectStateWord::default(),
             failure: None,
+            connect_error: None,
+            refresh: None,
         }
     }
 
@@ -129,35 +133,76 @@ impl HttpClient {
             self.resolver
                 .lookup_static_or_cache(&key.host, key.port, Instant::now())
         {
-            self.origin_ips.insert(key.clone(), addrs.clone());
             self.pool.entry(key).candidate_ips = addrs.into();
             self.pool.set_state(key, OriginState::Connecting);
             return self.open_connection(proactor, key);
         }
-        if self.pool.begin_dns(key) {
+        if !self.dns.contains_key(key) && self.pool.begin_dns(key) {
             self.start_dns(proactor, key)?;
         }
         Ok(())
     }
 
+    pub(super) fn expand_origin(
+        &mut self,
+        proactor: &mut Proactor,
+        key: &OriginKey,
+        id: crate::inbox::RequestId,
+    ) -> Result<()> {
+        if self.has_connecting(key) || self.dns.contains_key(key) {
+            return Ok(());
+        }
+        // One failed expansion must not trigger a new lookup on every driver tick.
+        let Some(request) = self.requests.get_mut(&id) else {
+            return Ok(());
+        };
+        if request.expansion_attempted {
+            return Ok(());
+        }
+        request.expansion_attempted = true;
+        if let Some(addrs) =
+            self.resolver
+                .lookup_static_or_cache(&key.host, key.port, Instant::now())
+        {
+            self.pool.entry(key).candidate_ips = addrs.into();
+            return self.open_connection(proactor, key);
+        }
+        // Candidate lists belong to one connection attempt. Only the resolver owns TTLs.
+        self.pool.entry(key).candidate_ips.clear();
+        if self.live_state(key).is_none() {
+            self.pool.set_state(key, OriginState::Idle);
+        }
+        self.start_dns(proactor, key)
+    }
+
     /// Submits the `A` and `AAAA` queries for `key`.
     ///
     /// # Errors
-    /// Returns a resolver submission error; the origin is returned to
-    /// [`OriginState::Idle`] so a later turn can retry the lookup.
+    /// Returns a resolver submission error, preserving any live sibling.
     fn start_dns(&mut self, proactor: &mut Proactor, key: &OriginKey) -> Result<()> {
         match self
             .resolver
             .start_query(proactor, &key.host, key.port, &self.inbox)
         {
             Ok(handles) => {
-                self.pool.set_query_handles(key, handles);
-                drop(self.dns.insert(key.clone(), DnsProgress::new()));
+                // Expansion has its own lookup progress. The pool state describes
+                // what existing connections can serve throughout that lookup.
+                if self.live_state(key).is_some() {
+                    self.pool.entry(key).query_handles = handles;
+                } else {
+                    self.pool.set_query_handles(key, handles);
+                }
+                let mut progress = DnsProgress::new();
+                progress.refresh =
+                    self.resolver
+                        .cache()
+                        .expired_family(&key.host, key.port, Instant::now());
+                drop(self.dns.insert(key.clone(), progress));
                 Ok(())
             }
             Err(error) => {
                 drop(self.dns.remove(key));
-                self.pool.set_state(key, OriginState::Idle);
+                self.reset_origin_state(key);
                 Err(error)
             }
         }
@@ -189,8 +234,14 @@ impl HttpClient {
         let Some(progress) = self.dns.get_mut(key) else {
             return;
         };
+        let first_address = !progress.state.test(ConnectStateWord::RESOLVED);
         let step = progress.record(resolution);
+        let retry = progress.connect_error;
+        let refresh = progress.refresh;
+        let refreshed = refresh == Some(resolution.family);
+        let waiting = refresh.is_some() && !refreshed && step.settlement.is_none();
         if step.usable {
+            progress.connect_error = None;
             self.resolver.store_cache(
                 &resolution.host,
                 resolution.port,
@@ -198,19 +249,45 @@ impl HttpClient {
                 resolution.ttl,
                 Instant::now(),
             );
-            self.merge_addresses(key, &resolution.addrs);
-            let state = self.pool.state(key).unwrap_or(OriginState::Idle);
-            let open = state == OriginState::ResolvingDns
-                || (state == OriginState::Connecting && !self.has_connecting(key));
-            if open {
-                self.pool.set_state(key, OriginState::Connecting);
-                if self.open_connection(proactor, key).is_err() {
-                    self.reset_origin_state(key);
+            let candidates = &mut self.pool.entry(key).candidate_ips;
+            for addr in &resolution.addrs {
+                if !candidates.contains(addr) {
+                    candidates.push_back(*addr);
                 }
+            }
+            if refreshed {
+                // Put the renewed family before the still-live fallback.
+                candidates.make_contiguous().sort_by_key(|addr| {
+                    addr.is_ipv6() != (resolution.family == AddressFamily::Ipv6)
+                });
+            }
+        }
+        if !waiting
+            && (first_address || retry.is_some() || refreshed)
+            && !self.has_connecting(key)
+            && self
+                .pool
+                .entry_ref(key)
+                .is_some_and(|entry| !entry.waiters.is_empty() && !entry.candidate_ips.is_empty())
+        {
+            if self.live_state(key).is_none() {
+                self.pool.set_state(key, OriginState::Connecting);
+            }
+            if let Err(error) = self.open_connection(proactor, key) {
+                self.fail_origin(key, error);
+                return;
             }
         }
         match step.settlement {
-            Some(DnsSettlement::Usable) => drop(self.dns.remove(key)),
+            Some(DnsSettlement::Usable) => {
+                drop(self.dns.remove(key));
+                drop(self.pool.take_query_handles(key));
+                if !step.usable
+                    && let Some(errno) = retry
+                {
+                    self.intents.push_back(Intent::Retry(key.clone(), errno));
+                }
+            }
             Some(DnsSettlement::Failed(reason)) => self.fail_origin(
                 key,
                 Error::DnsResolutionFailed {
@@ -222,46 +299,36 @@ impl HttpClient {
         }
     }
 
-    /// Adds addresses to both the origin's retained set and its pending
-    /// candidate queue, keeping the first occurrence of each address.
-    fn merge_addresses(&mut self, key: &OriginKey, addrs: &[std::net::SocketAddr]) {
-        let retained = self.origin_ips.entry(key.clone()).or_default();
-        for addr in addrs {
-            if !retained.contains(addr) {
-                retained.push(*addr);
-            }
-        }
-        let candidates = &mut self.pool.entry(key).candidate_ips;
-        for addr in addrs {
-            if !candidates.contains(addr) {
-                candidates.push_back(*addr);
-            }
-        }
-    }
-
-    /// Fails an origin's waiters, unless a working connection or an
-    /// outstanding address family can still serve them.
+    /// Report DNS failures to all coalesced waiters, including pool expansion.
     #[cold_sink]
     pub(super) fn fail_origin(&mut self, key: &OriginKey, error: Error) {
         drop(self.dns.remove(key));
         let handles = self.pool.take_query_handles(key);
         self.resolver.cancel_queries(&handles);
         if let Some(state) = self.live_state(key) {
-            // A sibling connection still serves this origin; failing the
-            // waiters would report an error for an origin that is usable.
+            // A failed refresh must leave any active sibling routable.
             self.pool.set_state(key, state);
-            return;
+            if !matches!(error, Error::DnsResolutionFailed { .. }) {
+                return;
+            }
+        } else {
+            self.pool.set_state(key, OriginState::Idle);
         }
-        self.pool.set_state(key, OriginState::Idle);
         let waiters = self.pool.take_waiters(key);
         let mut pending = Some(error);
         for id in waiters {
-            let outcome = pending
-                .take()
-                .unwrap_or_else(|| Error::DnsResolutionFailed {
-                    host: key.host.clone(),
-                    reason: String::from("no usable address"),
-                });
+            let outcome = match &pending {
+                Some(Error::DnsResolutionFailed { host, reason }) => Error::DnsResolutionFailed {
+                    host: host.clone(),
+                    reason: reason.clone(),
+                },
+                Some(Error::Io(e)) if e.raw_os_error().is_some() => Error::Io(
+                    std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or_default()),
+                ),
+                Some(Error::Proto(e)) => Error::Proto(e.clone()),
+                Some(Error::Timeout) => Error::Timeout,
+                _ => pending.take().unwrap_or(Error::ConnectionClosed),
+            };
             self.complete(id, Err(outcome));
         }
     }
@@ -317,16 +384,6 @@ impl HttpClient {
         proactor: &mut Proactor,
         key: &OriginKey,
     ) -> Result<()> {
-        let parallel = matches!(
-            self.pool.state(key),
-            Some(OriginState::ReadyHttp1 | OriginState::ReadyHttp2)
-        );
-        if parallel
-            && self.pool.entry(key).candidate_ips.is_empty()
-            && let Some(addrs) = self.origin_ips.get(key).cloned()
-        {
-            self.pool.entry(key).candidate_ips = addrs.into();
-        }
         let Some(addr) = self.pool.entry(key).candidate_ips.pop_front() else {
             self.fail_origin(
                 key,
@@ -376,14 +433,20 @@ impl HttpClient {
         if registered <= 1 {
             self.pool.set_state(key, OriginState::Connecting);
         }
-        // The connection is already staged on the ring; a missing deadline
-        // removes the connect timeout but must not discard the connection.
-        drop(self.arm_timer(
+        if let Err((error, _)) = self.arm_timer(
             proactor,
             self.config.connect_timeout,
             TimerKind::Connect(id),
             None,
-        ));
+        ) {
+            if let Some(conn) = self.conns.get_mut(&id) {
+                conn.want_close = true;
+            }
+            self.pool.remove_connection(key, id);
+            self.reset_origin_state(key);
+            self.flush_connection(proactor, id)?;
+            return Err(error);
+        }
         Ok(())
     }
 }
@@ -393,6 +456,7 @@ pub(super) fn http2_config(config: &ClientConfig) -> Http2Config {
     Http2Config {
         local_settings: Http2Settings {
             enable_push: false,
+            max_concurrent_streams: 128,
             max_header_list_size: u32::try_from(config.max_header_list_size).unwrap_or(u32::MAX),
             ..Http2Settings::default()
         },
@@ -504,6 +568,7 @@ mod tests {
         };
         let settings = http2_config(&config);
         assert_eq!(settings.max_body_size, 4096);
+        assert_eq!(settings.local_settings.max_concurrent_streams, 128);
         assert_eq!(settings.local_settings.max_header_list_size, 8192);
         assert!(!settings.local_settings.enable_push);
     }

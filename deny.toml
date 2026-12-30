@@ -39,4 +39,4 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/trunkszi/liburing-rs.git", "https://github.com/trunkszi/cares-rs.git"]
+allow-git = ["https://github.com/trunkszi/liburing-rs.git", "https://github.com/trunkszi/cares-rs.git", "https://github.com/trunkszi/uarch-rs.git"]

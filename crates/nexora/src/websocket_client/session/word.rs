@@ -17,11 +17,11 @@ impl WsSessionWord {
             2 => SessionPhase::Handshaking,
             3 => SessionPhase::Upgrading,
             4 => SessionPhase::Open,
-            5 => SessionPhase::CloseFlush,
-            6 => SessionPhase::CloseNotified,
-            7 => SessionPhase::Teardown,
-            8 => SessionPhase::TeardownNotified,
-            9 => SessionPhase::Closed,
+            5 => SessionPhase::CloseWait,
+            6 => SessionPhase::CloseFlush,
+            7 => SessionPhase::CloseNotified,
+            8 => SessionPhase::Teardown,
+            9 => SessionPhase::TeardownNotified,
             _ => SessionPhase::Closed,
         }
     }
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     #[test]
     fn unknown_phases_close_session() {
-        for phase in 10..=15 {
+        for phase in 11..=15 {
             let word = WsSessionWord::new(0x30 | phase);
             assert_eq!(word.phase(), SessionPhase::Closed);
             assert_eq!(word.dns_left(), 3);

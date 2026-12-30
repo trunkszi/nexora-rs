@@ -8,7 +8,7 @@ use std::{
 use liburing::{OperationId, OperationPayload, SubsystemId};
 
 use super::model::{Conn, Mode};
-use crate::{Error, Result, SocketState};
+use crate::{Error, Result, SocketState, proto::BytesMut};
 
 pub(super) fn conn_mut(conns: &mut [Option<Conn>], slot: usize) -> Option<&mut Conn> {
     conns.get_mut(slot)?.as_mut()
@@ -19,6 +19,8 @@ pub(super) fn want_recv(conn: &Conn, shutdown: bool) -> bool {
         || conn.io_state.close_pending()
         || conn.io_state.close_on()
         || conn.mode == Mode::Dead
+        || conn.backpressured()
+        || (conn.mode == Mode::Http1 && conn.outstanding > 0 && conn.plain.len() >= conn.high_water)
     {
         return false;
     }
@@ -31,49 +33,40 @@ pub(super) fn want_recv(conn: &Conn, shutdown: bool) -> bool {
     true
 }
 
-pub(super) fn queue_out(conn: &mut Conn, bytes: &[u8]) -> Result<()> {
-    if !conn.sock.has_tls() {
-        conn.pending.extend_from_slice(bytes);
+/// Retain the unconsumed codec batch while the socket drains. No further
+/// requests are dispatched until it fits below the send watermark.
+pub(super) fn queue_out(conn: &mut Conn, bytes: BytesMut) -> Result<()> {
+    if let Some(tail) = &mut conn.outbound {
+        tail.extend_from_slice(bytes.as_slice());
+    } else {
+        conn.outbound = Some(bytes);
+    }
+    refill(conn)
+}
+
+pub(super) fn refill(conn: &mut Conn) -> Result<()> {
+    let Some(bytes) = conn.outbound.as_mut() else {
         return Ok(());
-    }
-    let Some(mut tls) = conn.sock.take_tls() else {
-        return Err(Error::InvalidState(String::from("missing TLS session")));
     };
-    let mut offset = 0;
-    let mut error = None;
-    while offset < bytes.len() {
-        match tls.write_plaintext(&bytes[offset..]) {
-            Ok(0) => {
-                error = Some(Error::InvalidState(String::from(
-                    "TLS accepted no plaintext",
-                )));
-                break;
+    while !bytes.is_empty() && conn.pending.len() < conn.high_water {
+        let n = bytes.len().min(conn.high_water - conn.pending.len());
+        let chunk = &bytes.as_slice()[..n];
+        if let Some(tls) = conn.sock.tls_mut() {
+            let written = tls.write_plaintext(chunk)?;
+            tls.take_ciphertext(&mut conn.pending)?;
+            if written == 0 {
+                return Err(Error::InvalidState("TLS accepted no plaintext".into()));
             }
-            Ok(n) => offset += n,
-            Err(err) => {
-                error = Some(Error::from(err));
-                break;
-            }
-        }
-        if let Err(err) = tls.take_ciphertext(&mut conn.pending) {
-            error = Some(Error::from(err));
-            break;
+            bytes.advance(written);
+        } else {
+            conn.pending.extend_from_slice(chunk);
+            bytes.advance(n);
         }
     }
-    if error.is_none()
-        && let Err(err) = tls.take_ciphertext(&mut conn.pending)
-    {
-        error = Some(Error::from(err));
+    if bytes.is_empty() {
+        conn.outbound = None;
     }
-    conn.sock.set_tls(tls);
-    match error {
-        Some(err) => {
-            conn.mode = Mode::Dead;
-            conn.io_state.set_http_close(true);
-            Err(err)
-        }
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 pub(super) fn preface_decision(buf: &[u8]) -> Option<bool> {
@@ -159,6 +152,7 @@ pub(super) fn configure_listener(fd: RawFd, addr: SocketAddr, backlog: i32) -> R
     if rc != 0 {
         return Err(Error::Io(std::io::Error::last_os_error()));
     }
+    crate::socket::enable_tcp_nodelay(fd)?;
     bind_socket(fd, addr)?;
     // SAFETY: `fd` is a bound socket owned by the caller.
     let rc = unsafe { libc::listen(fd, backlog) };
@@ -259,4 +253,20 @@ pub(super) fn sockaddr_to_std(
     Err(Error::InvalidState(String::from(
         "unsupported socket address family",
     )))
+}
+
+#[test]
+fn listener_tcp_nodelay() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    for addr in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        // Exercise AF_INET6 even on hosts without ::1 on the loopback interface.
+        SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 0)),
+    ] {
+        let (fd, _) = listen(addr, 1)?;
+        // SAFETY: listen transferred sole ownership of the listening descriptor.
+        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert!(crate::socket::tcp_nodelay(listener.as_raw_fd())?, "{addr}");
+    }
+    Ok(())
 }

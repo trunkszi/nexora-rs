@@ -5,11 +5,7 @@ use std::time::{Duration, Instant};
 use liburing::{CompletionDispatcher, Proactor, UringError};
 
 use super::HttpClient;
-use crate::{
-    Error, Result,
-    inbox::InboxCommand,
-    pool::{operation_id, stage_cancel},
-};
+use crate::{Error, Result, inbox::InboxCommand, pool::operation_id};
 
 impl HttpClient {
     /// Cancels requests and drives every connection and timer to final completion.
@@ -90,11 +86,7 @@ impl HttpClient {
             self.start_close(proactor, id)?;
         }
         for &token in self.timers.keys() {
-            if !self.cancelling.contains(&token) {
-                let target = operation_id(self.config.net_subsystem, token)?;
-                stage_cancel(proactor, self.config.net_subsystem, target)?;
-                let _inserted = self.cancelling.insert(token);
-            }
+            proactor.cancel(operation_id(self.config.net_subsystem, token)?)?;
         }
         self.resolver.flush(proactor)
     }

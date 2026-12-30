@@ -1,0 +1,601 @@
+{
+  "proto_conformance": {
+    "requirements": {
+      "commands": {"docker": "^Docker version \\d", "h2spec": "^Version: 2\\.6\\.0\\b"},
+      "images": ["crossbario/autobahn-testsuite:25.10.1"],
+      "corpora": {
+        "hpack-test-case": {
+          "repository": "https://github.com/http2jp/hpack-test-case.git",
+          "commit": "8a1406e7d14bfcb6c046021f13cc15cfb162726d"
+        }
+      }
+    },
+    "parameters": {
+      "autobahn_cases": {
+        "quick": ["1.*", "2.*", "3.*", "4.*", "5.*", "6.1.*", "6.2.*", "6.3.*", "6.4.*", "7.*", "9.1.*"],
+        "full": ["1.*", "2.*", "3.*", "4.*", "5.*", "6.*", "7.*", "9.*", "10.*"]
+      },
+      "h2spec_arguments": ["--strict"],
+      "hpack_stories": {
+        "quick": {"complete_encoders": ["go-hpack", "nghttp2", "python-hpack"], "first_of_other_encoders": 6},
+        "full": "all"
+      },
+      "hpack_table_sizes": [4096, 0, 256, 64, 2048, 128, 4096],
+      "h2_attacks": ["rapid_reset", "continuation_one_byte_and_empty", "hpack_bomb", "ping_and_settings_flood", "step_four_stream_ids"],
+      "http1_round_trips": [
+        "head_response_with_length", "chunked_request_trailers", "chunked_response_trailers",
+        "close_delimited_response"
+      ],
+      "http1_reject_includes_incomplete": true,
+      "http1_garden_vectors": [
+        {
+          "id": "origin",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "query",
+          "kind": "request",
+          "wire": "GET /a?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/a?q=1",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "absolute",
+          "kind": "request",
+          "wire": "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "http://localhost/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "authority",
+          "kind": "request",
+          "wire": "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+          "expected": "accept",
+          "method": "CONNECT",
+          "target": "localhost:443",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "asterisk",
+          "kind": "request",
+          "wire": "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "OPTIONS",
+          "target": "*",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "head",
+          "kind": "request",
+          "wire": "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "HEAD",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "delete",
+          "kind": "request",
+          "wire": "DELETE /a HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "DELETE",
+          "target": "/a",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "escaped",
+          "kind": "request",
+          "wire": "GET /a%20b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/a%20b",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "lf",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\nHost: localhost\n\n",
+          "expected": "reject"
+        },
+        {
+          "id": "empty",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+          "expected": "accept",
+          "method": "POST",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "fixed",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc",
+          "expected": "accept",
+          "method": "POST",
+          "target": "/",
+          "body_len": 3,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "legacy",
+          "kind": "request",
+          "wire": "GET / HTTP/1.0\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "chunked",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+          "expected": "accept",
+          "method": "POST",
+          "target": "/",
+          "body_len": 3,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "bad_version",
+          "kind": "request",
+          "wire": "GET / HTTP/1.2\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "bad_method",
+          "kind": "request",
+          "wire": "G@T / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "target_space",
+          "kind": "request",
+          "wire": "GET /a b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "target_ctl",
+          "kind": "request",
+          "wire": "GET /a\u0001 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "target_nul",
+          "kind": "request",
+          "wire": "GET /a\u0000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "target_crlf",
+          "kind": "request",
+          "wire": "GET /a\r\nb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "missing_host",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "duplicate_host_10",
+          "kind": "request",
+          "wire": "GET / HTTP/1.0\r\nHost: localhost\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "duplicate_host_11",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "empty_length",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length:\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "negative_length",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "hex_length",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0x0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "duplicate_length",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0
+        },
+        {
+          "id": "obs_fold",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nX: a\r\n b\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "name_nul",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nX\u0000: b\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "value_ctl",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nX: a\u0001\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "name_ctl",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nX\u0001: a\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "value_nul",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nX: \u0000\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "invalid_transfer",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: unknown\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "chunk_ext_lf",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3;a\nb\r\nabc\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "chunk_ext_cr",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3;a\rb\r\nabc\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "chunk_ext_nul",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3;a\u0000b\r\nabc\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "length_then_chunked",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "chunked_then_length",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "conflicting_length",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+          "expected": "reject"
+        },
+        {
+          "id": "pipelined_conflict",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "pipelined_pair",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 39
+        },
+        {
+          "id": "http10_transfer_encoding",
+          "kind": "request",
+          "wire": "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "absolute_host_mismatch",
+          "kind": "request",
+          "wire": "GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "connect_host_mismatch",
+          "kind": "request",
+          "wire": "CONNECT a.example:443 HTTP/1.1\r\nHost: b.example:443\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "websocket_upgrade",
+          "kind": "request",
+          "wire": "GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/chat",
+          "body_len": 0,
+          "remaining_bytes": 0,
+          "connection": "upgrade"
+        },
+        {
+          "id": "upgrade_without_connection",
+          "kind": "request",
+          "wire": "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0,
+          "connection": "keep_alive"
+        },
+        {
+          "id": "upgrade_on_post",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nContent-Length: 3\r\n\r\nabc",
+          "expected": "accept",
+          "method": "POST",
+          "target": "/",
+          "body_len": 3,
+          "remaining_bytes": 0,
+          "connection": "keep_alive"
+        },
+        {
+          "id": "upgrade_in_http10",
+          "kind": "request",
+          "wire": "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+          "expected": "accept",
+          "method": "GET",
+          "target": "/",
+          "body_len": 0,
+          "remaining_bytes": 0,
+          "connection": "close"
+        },
+        {
+          "id": "length_list",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3, 3\r\n\r\nabc",
+          "expected": "reject"
+        },
+        {
+          "id": "chunk_size_overflow",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "chunked_trailer",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n",
+          "expected": "accept",
+          "method": "POST",
+          "target": "/",
+          "body_len": 3,
+          "remaining_bytes": 0,
+          "trailers": 1
+        },
+        {
+          "id": "trailer_content_length",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 3\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "trailer_host",
+          "kind": "request",
+          "wire": "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: b.example\r\n\r\n",
+          "expected": "reject"
+        },
+        {
+          "id": "response_length",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+          "eof": false,
+          "expected": "accept",
+          "status": 200,
+          "body_len": 3,
+          "remaining_bytes": 0,
+          "connection": "keep_alive"
+        },
+        {
+          "id": "response_to_head",
+          "kind": "response",
+          "request_method": "HEAD",
+          "wire": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+          "eof": false,
+          "expected": "accept",
+          "status": 200,
+          "body_len": 0,
+          "remaining_bytes": 0,
+          "connection": "keep_alive"
+        },
+        {
+          "id": "response_until_close",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\n\r\nabc",
+          "eof": true,
+          "expected": "accept",
+          "status": 200,
+          "body_len": 3,
+          "remaining_bytes": 0,
+          "connection": "close"
+        },
+        {
+          "id": "response_short_length",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
+          "eof": true,
+          "expected": "reject"
+        },
+        {
+          "id": "response_short_chunk",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+          "eof": true,
+          "expected": "reject"
+        },
+        {
+          "id": "response_chunked_trailer",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n",
+          "eof": false,
+          "expected": "accept",
+          "status": 200,
+          "body_len": 3,
+          "remaining_bytes": 0,
+          "trailers": 1
+        },
+        {
+          "id": "response_length_and_chunked",
+          "kind": "response",
+          "request_method": "GET",
+          "wire": "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+          "eof": false,
+          "expected": "reject"
+        },
+        {
+          "id": "response_connect_tunnel",
+          "kind": "response",
+          "request_method": "CONNECT",
+          "wire": "HTTP/1.1 200 OK\r\n\r\nabc",
+          "eof": false,
+          "expected": "accept",
+          "status": 200,
+          "body_len": 0,
+          "remaining_bytes": 3,
+          "connection": "upgrade"
+        }
+      ]
+    },
+    "cases": {
+      "proto_conformance.ws_autobahn_server": {
+        "executed": {"quick": 120, "full": 301},
+        "failed": 0,
+        "non_strict": 0,
+        "informational": {"min": 0}
+      },
+      "proto_conformance.ws_autobahn_client": {
+        "executed": {"quick": 120, "full": 301},
+        "failed": 0,
+        "non_strict": 0,
+        "informational": {"min": 0}
+      },
+      "proto_conformance.h2spec": {"executed": 147, "failed": 0, "skipped": 0},
+      "proto_conformance.hpack": {"stories": {"quick": 162, "full": 446}, "mismatches": 0, "table_size_updates": {"min": 6}},
+      "proto_conformance.h2_resilience": {"attacks": 5, "rapid_reset_streams": {"min": 2000}, "healthy_after_attack": 5},
+      "proto_conformance.http1_garden": {"vectors": 60, "round_trips": 4, "mismatches": 0}
+    },
+    "negative_controls": {
+      "proto_conformance.neg_ws_unchecked_utf8": {
+        "violation": "autobahn_utf8_failure",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "proto_conformance.neg_h2_zero_window_update": {
+        "violation": "h2spec_window_update_zero",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "proto_conformance.neg_h2_continuation_flood": {
+        "violation": "h2_continuation_flood_unbounded",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  },
+  "fuzz_equiv_ub": {
+    "requirements": {
+      "commands": {"cargo-fuzz": "^cargo-fuzz ", "miri": "^miri "},
+      "images": [],
+      "corpora": {}
+    },
+    "parameters": {
+      "fuzz_limits": {"rss_limit_mb": 1024, "seconds": {"quick": 8, "full": 60}},
+      "chunk_plans": ["whole", "1", "2", "header_boundary", "seeded_random"],
+      "miri_models": ["stacked", "tree"],
+      "miri_targets": ["codecs", "inbox", "alpn_policy"],
+      "sanitizer": "address"
+    },
+    "cases": {
+      "fuzz_equiv_ub.fuzz_http1": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.fuzz_hpack": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.fuzz_h2_connection": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.fuzz_ws_codec": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.fuzz_tls_session": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.fuzz_uri_headers": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_equiv_ub.equiv_http1": {"inputs": {"min": 10}, "plans": 5, "mismatches": 0},
+      "fuzz_equiv_ub.equiv_http2": {"inputs": {"min": 10}, "plans": 5, "mismatches": 0},
+      "fuzz_equiv_ub.equiv_websocket": {"inputs": {"min": 10}, "plans": 5, "mismatches": 0},
+      "fuzz_equiv_ub.equiv_tls": {"inputs": {"min": 10}, "plans": 5, "mismatches": 0},
+      "fuzz_equiv_ub.miri_stacked": {"targets": 3, "undefined_behavior": 0},
+      "fuzz_equiv_ub.miri_tree": {"targets": 3, "undefined_behavior": 0}
+    },
+    "negative_controls": {
+      "fuzz_equiv_ub.neg_equiv_corrupt_chunk": {
+        "violation": "equiv_event_mismatch",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}

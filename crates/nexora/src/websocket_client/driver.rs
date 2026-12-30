@@ -3,8 +3,8 @@
 use nexora_proto::Http1KeepAlive;
 
 pub(super) use super::transport::{
-    PeerAddr, client_context, close_raw, decode_op, drain_tls, handshake_seed, invalid, io_error,
-    open_socket, operation_id, push_wire, system_servers_csv,
+    PeerAddr, client_context, close_raw, decode_op, drain_tls, invalid, io_error, open_socket,
+    operation_id, push_wire, system_servers_csv,
 };
 use super::*;
 
@@ -27,7 +27,7 @@ impl WebSocketClient {
         }
         submissions.claim_completion(completion)?;
         let (tag, raw) = decode_op(completion.operation_id.payload());
-        if !(TAG_CONNECT..=TAG_PING_TIMEOUT).contains(&tag) {
+        if !(TAG_CONNECT..=TAG_CLOSE_TIMEOUT).contains(&tag) {
             return Ok(());
         }
         let id = if tag == TAG_CANCEL {
@@ -55,7 +55,7 @@ impl WebSocketClient {
                     owned.state.set_phase(SessionPhase::Closed);
                 }
             }
-            TAG_CONNECT_TIMEOUT | TAG_PING_TIMEOUT => {
+            TAG_CONNECT_TIMEOUT | TAG_PING_TIMEOUT | TAG_CLOSE_TIMEOUT => {
                 self.on_timer(&mut owned, tag, completion.result)
             }
             _ => {}
@@ -80,9 +80,15 @@ impl WebSocketClient {
         if session.state.phase().is_teardown() {
             return;
         }
+        let expired = session.connect_error.take();
         if result < 0 {
-            return self.fail(session, Error::Io(io_error(result)));
+            // An expired deadline surfaces as a cancelled connect.
+            let error = expired
+                .filter(|_| result == -libc::ECANCELED)
+                .unwrap_or_else(|| Error::Io(io_error(result)));
+            return self.retry_connect(session, error);
         }
+        session.addrs.clear();
         if !session.uri.scheme().is_tls() {
             return self.start_upgrade(session);
         }
@@ -109,13 +115,19 @@ impl WebSocketClient {
         if session.state.phase().is_teardown() {
             return;
         }
-        if result <= 0 {
-            let error = if result == 0 {
-                Error::ConnectionClosed
-            } else {
-                Error::Io(io_error(result))
-            };
-            return self.fail(session, error);
+        if result < 0 {
+            return self.fail(session, Error::Io(io_error(result)));
+        }
+        if result == 0 {
+            // After upgrade, report the loss only to this session's event handler.
+            // A dispatch error would also stop other owners of the shared ring.
+            if let Some(tls) = &mut session.tls
+                && let Err(error) = tls.feed_eof()
+                && !session.state.phase().is_receiving()
+            {
+                return self.fail(session, Error::Proto(error));
+            }
+            return self.fail(session, Error::ConnectionClosed);
         }
         let read = result as usize;
         if read > session.rx.len() {
@@ -156,6 +168,15 @@ impl WebSocketClient {
             }
         }
         self.advance(session);
+        if !self.retained.is_empty() {
+            // A terminal callback may have appended commands after the last
+            // successful dispatch. They follow all previously retained work.
+            self.retained
+                .extend(std::iter::from_fn(|| self.inbox.pop()));
+            for command in self.retained.drain(..) {
+                self.inbox.push(command);
+            }
+        }
     }
 
     /// Handles a send completion and releases the transmitted prefix.
@@ -173,14 +194,13 @@ impl WebSocketClient {
             return self.fail(session, Error::ConnectionClosed);
         }
         let sent = (result as usize).min(session.wire.len());
-        session.wire.advance(sent);
-        if session.wire.is_empty() && !session.deferred.is_empty() {
-            let deferred = std::mem::take(&mut session.deferred);
-            session.wire.extend_from_slice(&deferred);
+        session.release_sent(sent);
+        if let Err(error) = session.flush_backlog() {
+            self.fail(session, Error::Proto(error));
         }
     }
 
-    /// Handles a connect or keepalive deadline.
+    /// Handles a connect, keepalive, or close deadline.
     fn on_timer(&mut self, session: &mut Session, tag: u64, result: i32) {
         drop(session.timer.take());
         session.timer_op = None;
@@ -189,14 +209,20 @@ impl WebSocketClient {
         }
         match tag {
             TAG_CONNECT_TIMEOUT if session.state.phase() == SessionPhase::Connecting => {
-                if let Some(op) = session.connect_op.take() {
-                    session.cancels.push(op);
-                }
-                self.fail(session, Error::Timeout);
+                // The connect's own completion moves on to the next address.
+                session.cancels.extend(session.connect_op);
+                session.connect_error = Some(Error::Timeout);
             }
             TAG_PING_TIMEOUT if session.state.phase() == SessionPhase::Open => {
                 if let Err(error) = session.queue_message(WebSocketMessage::Ping(Bytes::new())) {
                     self.fail(session, Error::Proto(error));
+                }
+            }
+            TAG_CLOSE_TIMEOUT => {
+                // A peer still draining output queued before the close is slow,
+                // not stalled.
+                if !std::mem::take(&mut session.sent_since_timer) {
+                    self.fail(session, Error::Timeout);
                 }
             }
             _ => {}
@@ -236,7 +262,16 @@ impl WebSocketClient {
     fn advance(&mut self, session: &mut Session) {
         if session.state.phase() == SessionPhase::Upgrading {
             let mut http = Http1ClientCodec::default();
-            match http.decode_response(&mut session.plain, Method::Get) {
+            // Only the head decides the upgrade. Decoding it as a HEAD reply
+            // reports a refusal without waiting for the refusal's body.
+            let decoded = loop {
+                match http.decode_response(&mut session.plain, Method::Head) {
+                    Ok(Some((response, Http1KeepAlive::KeepAlive | Http1KeepAlive::Close)))
+                        if response.status.is_informational() => {}
+                    decoded => break decoded,
+                }
+            };
+            match decoded {
                 Ok(Some((response, Http1KeepAlive::Upgrade))) => {
                     if let Err(error) =
                         WebSocketHandshake::validate_upgrade_response(&response, &session.key)
@@ -247,6 +282,7 @@ impl WebSocketClient {
                     if let Some(callback) = session.on_open.take() {
                         let mut ctx = client_context(&self.inbox);
                         callback(&mut ctx, session.id, Ok(()));
+                        self.drain_session(session);
                     }
                 }
                 Ok(Some(_)) => {
@@ -261,26 +297,46 @@ impl WebSocketClient {
                 Err(error) => return self.fail(session, Error::Proto(error)),
             }
         }
-        // Once either side has started the close handshake, further bytes are
-        // not application data; decoding them would turn a peer's trailing junk
-        // into a protocol failure that aborts the close reply still to be sent.
-        if session.state.phase() != SessionPhase::Open {
-            return;
-        }
-        loop {
+        // Once the peer has closed, further bytes are not application data;
+        // decoding them would turn trailing junk into a protocol failure that
+        // aborts the close reply still to be sent.
+        while session.state.phase().is_receiving() {
             match session.websocket.decode_message(&mut session.plain) {
                 Ok(None) => return,
                 Ok(Some(message)) => {
                     if !self.dispatch(session, message) {
                         return;
                     }
+                    // The next decode can poison the codec for all non-Close frames.
+                    self.drain_session(session);
                 }
-                Err(error) => return self.fail(session, Error::Proto(error)),
-            }
-            if session.state.phase() != SessionPhase::Open {
-                return;
+                Err(error) => return self.protocol_close(session, error),
             }
         }
+    }
+
+    fn protocol_close(&mut self, session: &mut Session, error: ProtoError) {
+        session.plain.clear();
+        if !session.state.phase().is_closing() {
+            let code = match error {
+                ProtoError::InvalidUtf8(_) => WebSocketCloseCode::InvalidFramePayloadData,
+                ProtoError::WebSocketFrameTooLarge { .. }
+                | ProtoError::WebSocketMessageTooLarge { .. } => WebSocketCloseCode::MessageTooBig,
+                _ => WebSocketCloseCode::ProtocolError,
+            };
+            let close = WebSocketCloseFrame {
+                code,
+                reason: String::new(),
+            };
+            if session
+                .queue_message(WebSocketMessage::Close(Some(close)))
+                .is_err()
+            {
+                return self.fail(session, Error::Proto(error));
+            }
+        }
+        session.state.set_phase(SessionPhase::CloseFlush);
+        self.emit(session, WebSocketEvent::Close(None));
     }
 
     /// Handles one decoded message; returns whether decoding may continue.
@@ -297,8 +353,8 @@ impl WebSocketClient {
             }
             WebSocketMessage::Pong(data) => self.emit(session, WebSocketEvent::Pong(data)),
             WebSocketMessage::Close(close) => {
-                // The codec rejects a second close frame, so a session that
-                // already started the handshake only records the peer's reply.
+                // The codec rejects a second close frame, so a session waiting
+                // for this one only records the peer's reply.
                 // RFC 6455 recommends mirroring the received status code.
                 let echo = WebSocketCloseFrame {
                     code: close
@@ -321,7 +377,7 @@ impl WebSocketClient {
     }
 
     /// Delivers one event to the registered sink.
-    fn emit(&mut self, session: &mut Session, event: WebSocketEvent) {
+    pub(super) fn emit(&mut self, session: &mut Session, event: WebSocketEvent) {
         if matches!(event, WebSocketEvent::Close(_)) && !session.state.notify_close() {
             return;
         }
@@ -380,41 +436,64 @@ impl WebSocketClient {
         if session.state.phase() == SessionPhase::Closed {
             return Ok(());
         }
+        if session.state.phase().is_closing()
+            && session
+                .timer_op
+                .is_some_and(|op| decode_op(op.payload()).0 != TAG_CLOSE_TIMEOUT)
+        {
+            // The one timer slot now belongs to the close deadline.
+            session.cancels.extend(session.timer_op.take());
+        }
         self.stage_cancels(session, proactor)?;
         if session.state.phase().is_teardown() {
             return self.pump_close(session, proactor);
+        }
+        let reconnect = session.state.phase() == SessionPhase::Connecting
+            && session.connect_op.is_none()
+            && session.fd < 0;
+        // The previous attempt's timer still owns the slot until its last CQE.
+        if reconnect && session.timer.is_none() {
+            match self.stage_connect(session, proactor) {
+                Err(error @ Error::Uring(_)) => return Err(error),
+                Err(error) => self.retry_connect(session, error),
+                Ok(()) => {}
+            }
+            return Ok(());
         }
         if session.send_op.is_none() && !session.wire.is_empty() {
             self.stage_send(session, proactor)?;
         }
         let framed = matches!(
             session.state.phase(),
-            SessionPhase::Handshaking | SessionPhase::Upgrading | SessionPhase::Open
+            SessionPhase::Handshaking
+                | SessionPhase::Upgrading
+                | SessionPhase::Open
+                | SessionPhase::CloseWait
         );
-        // A closing session needs no more peer bytes: the remaining work is the
-        // close reply already on the wire, and continuing to receive would grow
+        // After the peer's close no more bytes are needed: the remaining work is
+        // the reply already on the wire, and continuing to receive would grow
         // `plain` with data that the codec must reject.
         if framed && session.recv_op.is_none() {
             self.stage_recv(session, proactor)?;
         }
+        let phase = session.state.phase();
+        if phase.is_closing() && phase != SessionPhase::CloseWait && !session.has_outbound() {
+            session.state.begin_teardown();
+            return self.pump_close(session, proactor);
+        }
+        if session.timer.is_some() {
+            return Ok(());
+        }
+        if phase.is_closing() {
+            session.sent_since_timer = false;
+            return self.stage_timer(session, proactor, TAG_CLOSE_TIMEOUT, self.close_timeout);
+        }
         let keepalive = self
             .config
             .ping_interval
-            .is_some_and(|interval| !interval.is_zero());
-        if session.state.phase() == SessionPhase::Open
-            && keepalive
-            && session.timer.is_none()
-            && session.timer_op.is_none()
-        {
-            self.stage_ping_timer(session, proactor)?;
-        }
-        if session.state.phase().is_closing()
-            && session.send_op.is_none()
-            && session.wire.is_empty()
-            && session.deferred.is_empty()
-        {
-            session.state.begin_teardown();
-            self.pump_close(session, proactor)?;
+            .filter(|interval| phase == SessionPhase::Open && !interval.is_zero());
+        if let Some(interval) = keepalive {
+            self.stage_timer(session, proactor, TAG_PING_TIMEOUT, interval)?;
         }
         Ok(())
     }
@@ -532,20 +611,20 @@ impl WebSocketClient {
         Ok(())
     }
 
-    /// Stages one keepalive deadline.
-    fn stage_ping_timer(&mut self, session: &mut Session, proactor: &mut Proactor) -> Result<()> {
-        let Some(interval) = self
-            .config
-            .ping_interval
-            .filter(|interval| !interval.is_zero())
-        else {
-            return Ok(());
-        };
-        let timeout = Timeout::new(interval)?;
-        let op = operation_id(self.config.net_subsystem, TAG_PING_TIMEOUT, session.id);
+    /// Arms the session's single deadline slot, which must be empty.
+    pub(super) fn stage_timer(
+        &mut self,
+        session: &mut Session,
+        proactor: &mut Proactor,
+        tag: u64,
+        delay: Duration,
+    ) -> Result<()> {
+        let timeout = Timeout::new(delay)?;
+        let op = operation_id(self.config.net_subsystem, tag, session.id);
         proactor.prepare_sqe_with(op, |sqe| {
             // SAFETY: The `Timeout` owner stays in `session.timer` until its
-            // own final CQE, including after cancellation.
+            // own final CQE, including after cancellation, so the kernel reads
+            // live boxed timespec storage.
             unsafe { timeout.prepare(sqe) }
         })?;
         session.timer = Some(timeout);
@@ -564,74 +643,12 @@ impl WebSocketClient {
                 send_op,
                 ..
             } = &mut *session;
-            tls.as_mut()
-                .map(|tls| drain_tls(tls, wire, deferred, send_op.is_some()))
+            tls.as_mut().map_or(Ok(()), |tls| {
+                drain_tls(tls, wire, deferred, send_op.is_some())
+            })
         };
-        if let Some(Err(error)) = outcome {
+        if let Err(error) = outcome.and_then(|()| session.flush_backlog()) {
             self.fail(session, Error::Proto(error));
         }
-    }
-
-    /// Applies completed family lookups to their sessions.
-    pub(super) fn apply_dns(&mut self, proactor: &mut Proactor) -> Result<usize> {
-        let mut applied = 0;
-        loop {
-            let popped = self
-                .dns_outcomes
-                .try_borrow_mut()
-                .ok()
-                .and_then(|mut queue| queue.pop_front());
-            let Some((lookup, addrs, error)) = popped else {
-                break;
-            };
-            applied += 1;
-            let Some(id) = self.dns_waiters.get(&lookup).copied() else {
-                continue;
-            };
-            let Some(mut owned) = self.sessions.remove(&id) else {
-                self.dns_waiters.remove(&lookup);
-                continue;
-            };
-            if owned.lookup != Some(lookup) {
-                self.dns_waiters.remove(&lookup);
-                self.sessions.insert(id, owned);
-                continue;
-            }
-            owned
-                .state
-                .set_dns_left(owned.state.dns_left().saturating_sub(1));
-            if let Some(error) = error
-                && owned.dns_reason.is_none()
-            {
-                owned.dns_reason = Some(error);
-            }
-            if let Some(addr) = addrs.first().copied() {
-                owned.lookup = None;
-                owned.state.set_phase(SessionPhase::Connecting);
-                self.sessions.insert(id, owned);
-                self.dns_waiters.remove(&lookup);
-                // The drive loop has no caller to return this error to, so the
-                // open callback is the only place the failure can surface.
-                if let Err(error) = self.begin_connect(proactor, id, addr)
-                    && let Some(mut failed) = self.sessions.remove(&id)
-                {
-                    self.fail(&mut failed, error);
-                    self.sessions.insert(id, failed);
-                }
-            } else if owned.state.dns_left() == 0 {
-                owned.lookup = None;
-                let host = owned.uri.host().to_owned();
-                let reason = owned
-                    .dns_reason
-                    .take()
-                    .unwrap_or_else(|| String::from("no records"));
-                self.fail(&mut owned, Error::DnsResolutionFailed { host, reason });
-                self.dns_waiters.remove(&lookup);
-                self.sessions.insert(id, owned);
-            } else {
-                self.sessions.insert(id, owned);
-            }
-        }
-        Ok(applied)
     }
 }

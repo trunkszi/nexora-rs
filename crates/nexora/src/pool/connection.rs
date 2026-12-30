@@ -77,6 +77,18 @@ impl Connection {
         Ok(())
     }
 
+    pub(crate) fn resume_output(&mut self) -> std::result::Result<(), ProtoError> {
+        if !self.want_close
+            && self.send_op.is_none()
+            && self.tx_inflight.is_empty()
+            && self.tx_pending.is_empty()
+            && !self.out.is_empty()
+        {
+            self.pump()?;
+        }
+        Ok(())
+    }
+
     /// Stages whatever this connection needs next, deferring close until every
     /// submitted operation has delivered its final completion.
     pub(crate) fn flush(
@@ -102,6 +114,7 @@ impl Connection {
             };
         }
         if matches!(self.kind, ConnKind::Http1 | ConnKind::Http2) {
+            self.resume_output()?;
             if self.rx_op.is_none() {
                 stage_recv(proactor, subsystem, ops, self)?;
             }
@@ -146,8 +159,7 @@ pub(crate) fn open_socket(addr: &SocketAddr) -> Result<RawFd> {
         SocketAddr::V4(_) => libc::AF_INET,
         SocketAddr::V6(_) => libc::AF_INET6,
     };
-    // SAFETY: `socket` borrows no storage; the descriptor is owned by the
-    // connection and closed through io_uring exactly once.
+    // SAFETY: socket takes only scalar arguments and transfers ownership on success.
     let fd = unsafe {
         libc::socket(
             family,
@@ -157,6 +169,10 @@ pub(crate) fn open_socket(addr: &SocketAddr) -> Result<RawFd> {
     };
     if fd < 0 {
         return Err(Error::Io(std::io::Error::last_os_error()));
+    }
+    if let Err(error) = crate::socket::enable_tcp_nodelay(fd) {
+        close_raw(fd);
+        return Err(error);
     }
     Ok(fd)
 }
@@ -233,7 +249,7 @@ pub(crate) fn stage_send(
     // SAFETY: Writes to the shared storage detach it, so this pointer stays valid
     // and `tx_inflight` is not mutated until the send completes.
     proactor.prepare_sqe_with(id, |sqe| unsafe {
-        net::prep_send(sqe, conn.fd, pointer, len, 0)
+        send::prepare(sqe, conn.fd, pointer, len)
     })?;
     ops.insert(token, OpKind::Send(conn.id));
     conn.send_op = Some(id);
@@ -256,21 +272,6 @@ pub(crate) fn stage_close(
     ops.insert(token, OpKind::Close(conn.id));
     conn.close_op = Some(id);
     conn.in_flight_ops += 1;
-    Ok(())
-}
-
-/// Cancels one submitted operation by its kernel identity.
-pub(crate) fn stage_cancel(
-    proactor: &mut Proactor,
-    subsystem: SubsystemId,
-    target: OperationId,
-) -> Result<()> {
-    let token = next_token();
-    // SAFETY: Cancellation matches the target's operation key only; the target's
-    // storage remains retained until its own final completion arrives.
-    proactor.prepare_sqe_with(operation_id(subsystem, token)?, |sqe| unsafe {
-        net::prep_cancel(sqe, target, 0)
-    })?;
     Ok(())
 }
 
@@ -303,6 +304,21 @@ impl Drop for Connection {
             }
         }
     }
+}
+
+#[test]
+fn client_tcp_nodelay() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    for addr in [
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    ] {
+        let fd = open_socket(&addr)?;
+        // SAFETY: open_socket transferred a fresh, exclusively owned descriptor.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert!(crate::socket::tcp_nodelay(socket.as_raw_fd())?, "{addr}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

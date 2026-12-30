@@ -5,11 +5,14 @@ use uarch::prelude::*;
 mod ring;
 use ring::EntryRing;
 
-use super::huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
+use super::huffman::{huffman_decode, huffman_decode_into, huffman_encode, huffman_encoded_len};
 use crate::{BytesMut, ProtoError, Result};
 
 const INITIAL_TABLE_SIZE: usize = 4096;
 const DEFAULT_HEADER_LIST_SIZE: usize = 16 * 1024;
+/// Size updates accepted per header block. RFC 7541, section 4.2 needs at most
+/// two; the margin tolerates encoders that signal every change.
+const MAX_TABLE_UPDATES: usize = 16;
 
 // RFC 7541 Appendix A. Index zero is reserved and is not stored here.
 const STATIC_TABLE: [(&str, &str); 61] = [
@@ -109,7 +112,7 @@ impl DynamicTable {
     }
 
     fn insert(&mut self, name: String, value: String) {
-        let Some(size) = entry_size(&name, &value) else {
+        let Some(size) = entry_size(name.len(), value.len()) else {
             self.entries.clear();
             self.size = 0;
             return;
@@ -239,7 +242,8 @@ impl HpackEncoder {
                 continue;
             }
             let indexed = !sensitive
-                && entry_size(name, value).is_some_and(|size| size <= self.table.maximum);
+                && entry_size(name.len(), value.len())
+                    .is_some_and(|size| size <= self.table.maximum);
             let (prefix, flags) = if sensitive {
                 (4, 0x10)
             } else if indexed {
@@ -315,6 +319,8 @@ impl HpackDecoder {
     /// Decodes one complete header block, preserving order and duplicate fields.
     /// A list-size rejection still processes valid table changes through the end
     /// of the block, allowing later streams to reuse the compression context.
+    /// Fields after the limit are validated without being returned or, unless
+    /// they enter the dynamic table, stored.
     /// Names and values must be UTF-8 because this API exposes Rust strings.
     /// A compression error permanently rejects later blocks because the peer's
     /// table state can no longer be recovered from the malformed block.
@@ -344,8 +350,8 @@ impl HpackDecoder {
         let mut list_size = 0usize;
         let mut too_large = false;
         let mut saw_field = false;
-        let mut first_update = None;
         let mut update_count = 0;
+        let mut scratch = Vec::new();
         while let Some(&first) = block.get(cursor) {
             if first & 0xe0 == 0x20 {
                 if saw_field {
@@ -353,20 +359,19 @@ impl HpackDecoder {
                 }
                 let size = decode_integer(block, &mut cursor, 5)?;
                 update_count += 1;
-                if update_count > 2 || first_update.is_some_and(|minimum| size < minimum) {
-                    return Err(hpack_error("invalid table size update sequence"));
+                if update_count > MAX_TABLE_UPDATES {
+                    return Err(hpack_error("too many table size updates"));
                 }
                 if size > self.max_table_size {
                     return Err(hpack_error("table size update exceeds permitted maximum"));
                 }
+                // Any update in the sequence may carry the required reduction.
                 if self
                     .required_reduction
-                    .is_some_and(|minimum| size > minimum)
+                    .is_some_and(|minimum| size <= minimum)
                 {
-                    return Err(hpack_error("table size update omits required reduction"));
+                    self.required_reduction = None;
                 }
-                self.required_reduction = None;
-                first_update = Some(size);
                 self.table.resize(size);
                 continue;
             }
@@ -379,8 +384,8 @@ impl HpackDecoder {
                 let index = decode_integer(block, &mut cursor, 7)?;
                 let (name, value) = self.table.get(index)?;
                 add_list_size(
-                    name,
-                    value,
+                    name.len(),
+                    value.len(),
                     &mut list_size,
                     &mut too_large,
                     self.max_header_list_size,
@@ -392,6 +397,18 @@ impl HpackDecoder {
             } else {
                 let prefix = if incremental { 6 } else { 4 };
                 let index = decode_integer(block, &mut cursor, prefix)?;
+                if too_large {
+                    let (name, value) =
+                        self.discard_literal(block, &mut cursor, index, incremental, &mut scratch)?;
+                    add_list_size(
+                        name,
+                        value,
+                        &mut list_size,
+                        &mut too_large,
+                        self.max_header_list_size,
+                    );
+                    continue;
+                }
                 let name = if index == 0 {
                     decode_string(block, &mut cursor)?
                 } else {
@@ -399,8 +416,8 @@ impl HpackDecoder {
                 };
                 let value = decode_string(block, &mut cursor)?;
                 add_list_size(
-                    &name,
-                    &value,
+                    name.len(),
+                    value.len(),
                     &mut list_size,
                     &mut too_large,
                     self.max_header_list_size,
@@ -410,7 +427,9 @@ impl HpackDecoder {
             if incremental {
                 self.table.insert(field.0.clone(), field.1.clone());
             }
-            if !too_large {
+            if too_large {
+                headers.clear();
+            } else {
                 headers.push(field);
             }
         }
@@ -425,6 +444,44 @@ impl HpackDecoder {
         }
         Ok(headers)
     }
+
+    /// Validates a literal of a rejected list and returns its name and value
+    /// lengths. Only an entry that fits the dynamic table is copied out of
+    /// `scratch`, so the retained memory stays within the table limit.
+    fn discard_literal(
+        &mut self,
+        block: &[u8],
+        cursor: &mut usize,
+        index: usize,
+        incremental: bool,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(usize, usize)> {
+        scratch.clear();
+        let name_len = if index == 0 {
+            decode_string_into(block, cursor, scratch)?;
+            scratch.len()
+        } else {
+            let name = self.table.get(index)?.0;
+            // A two-octet reference must not cost a copy of a long name.
+            if incremental {
+                scratch.extend_from_slice(name.as_bytes());
+            }
+            name.len()
+        };
+        let value_start = scratch.len();
+        decode_string_into(block, cursor, scratch)?;
+        let value_len = scratch.len() - value_start;
+        if incremental {
+            if name_len + value_len + 32 > self.table.maximum {
+                self.table.evict_to(0);
+            } else {
+                let (name, value) = scratch.split_at(value_start);
+                self.table
+                    .insert(utf8(name)?.to_owned(), utf8(value)?.to_owned());
+            }
+        }
+        Ok((name_len, value_len))
+    }
 }
 
 #[cold_sink]
@@ -433,11 +490,17 @@ fn hpack_error(reason: &str) -> ProtoError {
 }
 
 #[hot_inline]
-fn entry_size(name: &str, value: &str) -> Option<usize> {
-    name.len().checked_add(value.len())?.checked_add(32)
+fn entry_size(name: usize, value: usize) -> Option<usize> {
+    name.checked_add(value)?.checked_add(32)
 }
 
-fn add_list_size(name: &str, value: &str, total: &mut usize, too_large: &mut bool, maximum: usize) {
+fn add_list_size(
+    name: usize,
+    value: usize,
+    total: &mut usize,
+    too_large: &mut bool,
+    maximum: usize,
+) {
     match entry_size(name, value).and_then(|size| total.checked_add(size)) {
         Some(size) => {
             *total = size;
@@ -508,7 +571,8 @@ fn encode_string(value: &str, out: &mut BytesMut) {
     }
 }
 
-fn decode_string(input: &[u8], cursor: &mut usize) -> Result<String> {
+/// Reads one string's wire octets and whether they are Huffman coded.
+fn string_octets<'a>(input: &'a [u8], cursor: &mut usize) -> Result<(&'a [u8], bool)> {
     let first = *input
         .get(*cursor)
         .ok_or_else(|| hpack_error("missing string length"))?;
@@ -520,10 +584,30 @@ fn decode_string(input: &[u8], cursor: &mut usize) -> Result<String> {
         .get(*cursor..end)
         .ok_or_else(|| hpack_error("truncated string"))?;
     *cursor = end;
-    let bytes = if first & 0x80 != 0 {
+    Ok((bytes, first & 0x80 != 0))
+}
+
+fn decode_string(input: &[u8], cursor: &mut usize) -> Result<String> {
+    let (bytes, huffman) = string_octets(input, cursor)?;
+    let bytes = if huffman {
         huffman_decode(bytes)?
     } else {
         bytes.to_vec()
     };
     String::from_utf8(bytes).map_err(|_| hpack_error("string is not UTF-8"))
+}
+
+fn decode_string_into(input: &[u8], cursor: &mut usize, out: &mut Vec<u8>) -> Result<()> {
+    let (bytes, huffman) = string_octets(input, cursor)?;
+    let start = out.len();
+    if huffman {
+        huffman_decode_into(bytes, out)?;
+    } else {
+        out.extend_from_slice(bytes);
+    }
+    utf8(&out[start..]).map(|_| ())
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| hpack_error("string is not UTF-8"))
 }

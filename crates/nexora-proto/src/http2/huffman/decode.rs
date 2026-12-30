@@ -110,8 +110,7 @@ fn decode_nibble(
     Ok(())
 }
 
-pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
+pub(super) fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut node = 0;
     let mut trailing_bits = 0;
     let mut trailing_ones = true;
@@ -121,20 +120,20 @@ pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>> {
             &mut node,
             &mut trailing_bits,
             &mut trailing_ones,
-            &mut out,
+            out,
         )?;
         decode_nibble(
             byte & 15,
             &mut node,
             &mut trailing_bits,
             &mut trailing_ones,
-            &mut out,
+            out,
         )?;
     }
     if ilp_any!(trailing_bits > 7, !trailing_ones) {
         return Err(invalid_padding());
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cold_sink]

@@ -26,6 +26,9 @@ pub(super) enum SessionPhase {
     Handshaking,
     Upgrading,
     Open,
+    /// The local close is queued or sent; peer frames are still decoded.
+    CloseWait,
+    /// Only bytes already queued remain before teardown.
     CloseFlush,
     CloseNotified,
     Teardown,
@@ -41,9 +44,11 @@ impl SessionPhase {
             }
             Self::Open => SessionSuperstate::Open,
             Self::Closed => SessionSuperstate::Closed,
-            Self::CloseFlush | Self::CloseNotified | Self::Teardown | Self::TeardownNotified => {
-                SessionSuperstate::Closing
-            }
+            Self::CloseWait
+            | Self::CloseFlush
+            | Self::CloseNotified
+            | Self::Teardown
+            | Self::TeardownNotified => SessionSuperstate::Closing,
         }
     }
     #[uarch::hot_inline]
@@ -52,6 +57,11 @@ impl SessionPhase {
             self.superstate(),
             SessionSuperstate::Closing | SessionSuperstate::Closed
         )
+    }
+    /// Reports whether peer frames are still decoded and delivered.
+    #[uarch::hot_inline]
+    pub(super) const fn is_receiving(self) -> bool {
+        matches!(self, Self::Open | Self::CloseWait)
     }
     #[uarch::hot_inline]
     pub(super) const fn is_teardown(self) -> bool {
@@ -98,6 +108,15 @@ pub(super) struct Session {
     pub(super) rx: Box<[u8]>,
     pub(super) wire: BytesMut,
     pub(super) deferred: BytesMut,
+    /// Plaintext waiting for room in the bounded TLS and wire buffers.
+    pub(super) backlog: BytesMut,
+    /// Whether output up to the local close was sent since the last deadline.
+    pub(super) sent_since_timer: bool,
+    /// Bytes of `backlog` up to and including the local close frame.
+    close_plain: usize,
+    /// Queued wire bytes up to and including the local close frame. Provisional
+    /// while `close_plain` is nonzero.
+    close_wire: usize,
     pub(super) send_op: Option<OperationId>,
     pub(super) recv_op: Option<OperationId>,
     pub(super) connect_op: Option<OperationId>,
@@ -108,6 +127,10 @@ pub(super) struct Session {
     pub(super) inflight: usize,
     pub(super) lookup: Option<u64>,
     pub(super) dns_reason: Option<String>,
+    /// Addresses not yet tried, in connection order.
+    pub(super) addrs: VecDeque<SocketAddr>,
+    /// Failure to report if the remaining lookup supplies no address.
+    pub(super) connect_error: Option<Error>,
     pub(super) on_open: Option<OpenCallback>,
 }
 impl Session {
@@ -140,6 +163,10 @@ impl Session {
             rx: vec![0_u8; RX_BUFFER_SIZE].into_boxed_slice(),
             wire: BytesMut::with_capacity(4096),
             deferred: BytesMut::with_capacity(1024),
+            backlog: BytesMut::with_capacity(0),
+            sent_since_timer: false,
+            close_plain: 0,
+            close_wire: 0,
             send_op: None,
             recv_op: None,
             connect_op: None,
@@ -150,6 +177,8 @@ impl Session {
             inflight: 0,
             lookup: None,
             dns_reason: None,
+            addrs: VecDeque::new(),
+            connect_error: None,
             on_open: Some(on_open),
         }
     }
@@ -159,35 +188,80 @@ impl Session {
     ) -> std::result::Result<(), ProtoError> {
         let mut bytes = BytesMut::with_capacity(64);
         self.websocket.encode_message(&message, &mut bytes)?;
-        self.queue_app(&bytes)
+        self.queue_app(&bytes)?;
+        if matches!(message, WebSocketMessage::Close(_)) {
+            self.close_plain = self.backlog.len();
+            self.close_wire = self.wire.len() + self.deferred.len();
+        }
+        Ok(())
     }
+    /// Releases `sent` wire bytes. Only output owed up to the local close counts
+    /// as progress; replies queued behind it must not extend the deadline.
+    pub(super) fn release_sent(&mut self, sent: usize) {
+        self.wire.advance(sent);
+        if self.wire.is_empty() && !self.deferred.is_empty() {
+            let deferred = std::mem::take(&mut self.deferred);
+            self.wire.extend_from_slice(&deferred);
+        }
+        self.sent_since_timer |= self.close_plain > 0 || self.close_wire > 0;
+        self.close_wire = self.close_wire.saturating_sub(sent);
+    }
+    /// Queues application bytes, encrypting as much as the wire can hold now.
     pub(super) fn queue_app(&mut self, bytes: &[u8]) -> std::result::Result<(), ProtoError> {
         if self.tls.is_none() {
             let in_flight = self.send_op.is_some();
             push_wire(&mut self.wire, &mut self.deferred, in_flight, bytes);
             return Ok(());
         }
-        let mut rest = bytes;
-        for _ in 0..MAX_WRITE_ROUNDS {
-            if rest.is_empty() {
-                return Ok(());
-            }
-            let Some(tls) = self.tls.as_mut() else {
-                return Ok(());
-            };
-            let accepted = tls.write_plaintext(rest)?;
-            if accepted == 0 {
+        // Bytes may not overtake plaintext that is already waiting.
+        let accepted = if self.backlog.is_empty() {
+            self.encrypt(bytes)?
+        } else {
+            0
+        };
+        self.backlog.extend_from_slice(&bytes[accepted..]);
+        Ok(())
+    }
+    /// Encrypts waiting plaintext into the room released by a completed send.
+    pub(super) fn flush_backlog(&mut self) -> std::result::Result<(), ProtoError> {
+        if self.backlog.is_empty() {
+            return Ok(());
+        }
+        let mut backlog = std::mem::take(&mut self.backlog);
+        // Stopping at the close frame keeps its end on a known wire offset.
+        let limit = match self.close_plain {
+            0 => backlog.len(),
+            owed => owed,
+        };
+        let accepted = self.encrypt(&backlog[..limit])?;
+        backlog.advance(accepted);
+        self.backlog = backlog;
+        if self.close_plain > 0 {
+            self.close_plain -= accepted;
+            self.close_wire = self.wire.len() + self.deferred.len();
+        }
+        Ok(())
+    }
+    pub(super) fn has_outbound(&self) -> bool {
+        self.send_op.is_some()
+            || !(self.wire.is_empty() && self.deferred.is_empty() && self.backlog.is_empty())
+    }
+    /// Encrypts a prefix of `bytes` and returns its length.
+    fn encrypt(&mut self, bytes: &[u8]) -> std::result::Result<usize, ProtoError> {
+        let in_flight = self.send_op.is_some();
+        let Some(tls) = self.tls.as_mut() else {
+            return Ok(0);
+        };
+        let mut accepted = 0;
+        while accepted < bytes.len() && self.wire.len() + self.deferred.len() < WIRE_HIGH_WATER {
+            let count = tls.write_plaintext(&bytes[accepted..])?;
+            drain_tls(tls, &mut self.wire, &mut self.deferred, in_flight)?;
+            if count == 0 {
                 break;
             }
-            rest = &rest[accepted..];
-            let in_flight = self.send_op.is_some();
-            drain_tls(tls, &mut self.wire, &mut self.deferred, in_flight)?;
+            accepted += count;
         }
-        if rest.is_empty() {
-            Ok(())
-        } else {
-            Err(ProtoError::Tls(String::from("TLS write made no progress")))
-        }
+        Ok(accepted)
     }
 }
 

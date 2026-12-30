@@ -1,0 +1,3 @@
+http://example.test/%7Eabc/./b/../c
+#frag
+X-A: 	b 

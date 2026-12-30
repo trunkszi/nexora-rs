@@ -682,17 +682,13 @@ mod scenario_tests {
             "Transfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 7\r\n\r\n",
             "Transfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n",
             "Transfer-Encoding: chunked\r\n\r\nxyz\r\n",
-            "Upgrade: websocket\r\nContent-Length: 1\r\n\r\nx",
-            "Upgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "Transfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffffffffffff\r\n",
         ] {
             let mut wire =
                 buffer(format!("POST / HTTP/1.1\r\nHost: localhost\r\n{framing}").as_bytes());
             reject_wire(&mut wire, true);
-            if !framing.starts_with("Upgrade:") {
-                let mut wire = buffer(format!("HTTP/1.1 200 OK\r\n{framing}").as_bytes());
-                reject_wire(&mut wire, false);
-            }
+            let mut wire = buffer(format!("HTTP/1.1 200 OK\r\n{framing}").as_bytes());
+            reject_wire(&mut wire, false);
         }
     }
 
@@ -782,7 +778,7 @@ mod scenario_tests {
     }
 
     #[test]
-    fn eof_delimited_response_fails_without_an_eof_notification_api() {
+    fn eof_delimited_response_waits_for_an_eof_notification() -> Result<()> {
         for head in [
             b"HTTP/1.1 200 OK\r\n\r\n".as_slice(),
             b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n".as_slice(),
@@ -790,11 +786,13 @@ mod scenario_tests {
             let mut wire = buffer(head);
             wire.extend_from_slice(b"indeterminate body");
             let before = wire.clone();
-            assert!(matches!(
-                Http1ClientCodec::default().decode_response(&mut wire, Method::Get),
-                Err(ProtoError::Http1Protocol(_))
-            ));
+            let mut codec = Http1ClientCodec::default();
+            assert!(codec.decode_response(&mut wire, Method::Get)?.is_none());
             assert_eq!(wire, before);
+            let (response, state) = complete(codec.finish_eof(&mut wire, Method::Get)?);
+            assert_eq!(response.body.as_slice(), b"indeterminate body");
+            assert_eq!(state, Http1KeepAlive::Close);
         }
+        Ok(())
     }
 }

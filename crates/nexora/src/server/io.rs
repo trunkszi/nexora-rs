@@ -2,7 +2,7 @@
 
 use liburing::{
     Completion, Proactor,
-    ops::net::{prep_accept, prep_close, prep_recv, prep_send},
+    ops::net::{prep_accept, prep_close, prep_recv},
 };
 
 use super::{
@@ -55,7 +55,13 @@ impl<S: HttpService> State<S> {
             }
             if matches!(
                 result.saturating_neg(),
-                libc::EAGAIN | libc::EINTR | libc::ECONNABORTED
+                libc::EAGAIN
+                    | libc::EINTR
+                    | libc::ECONNABORTED
+                    | libc::EMFILE
+                    | libc::ENFILE
+                    | libc::ECONNRESET
+                    | libc::EPROTO
             ) {
                 return Ok(());
             }
@@ -69,6 +75,21 @@ impl<S: HttpService> State<S> {
             // and it is not installed in a connection yet.
             unsafe { libc::close(fd) };
             return Ok(());
+        }
+        if let Err(error) = crate::socket::enable_tcp_nodelay(fd) {
+            // SAFETY: The accepted descriptor has not been installed or submitted.
+            unsafe { libc::close(fd) };
+            return match error {
+                Error::Io(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ECONNRESET | libc::ECONNABORTED | libc::ENOTCONN | libc::EINVAL)
+                    ) =>
+                {
+                    Ok(())
+                }
+                other => Err(other),
+            };
         }
         let peer = match sockaddr_to_std(&self.accept_addr, self.accept_len) {
             Ok(peer) => peer,
@@ -103,6 +124,17 @@ impl<S: HttpService> State<S> {
             raw: BytesMut::new(),
             plain: BytesMut::new(),
             pending: BytesMut::new(),
+            high_water: self.config.io_buffer_size.max(1),
+            outbound: None,
+            replies: Default::default(),
+            // The HTTP request budget only governs inbound HTTP framing.
+            input_limit: self
+                .config
+                .max_body_size
+                .saturating_add(self.config.max_header_list_size)
+                .saturating_add(self.config.io_buffer_size)
+                .saturating_add(65536),
+            close_sent: false,
             inflight_tx: 0,
             io_state: Default::default(),
             outstanding: 0,
@@ -125,6 +157,15 @@ impl<S: HttpService> State<S> {
         let mut retire_failed = false;
         let present = if let Some(conn) = conn_mut(&mut self.conns, slot) {
             conn.io_state.set_recv_on(false);
+            if result == 0
+                && let Some(tls) = conn.sock.tls_mut()
+            {
+                if tls.feed_eof().is_ok() {
+                    tls.send_close_notify();
+                }
+                // Retire only this slot. fail_conn preserves any queued alert.
+                retire_failed = tls.take_ciphertext(&mut conn.pending).is_err();
+            }
             match conn.sock.complete_op() {
                 Ok(true) => conn.io_state.set_close_pending(true),
                 Ok(false) => {}
@@ -153,10 +194,14 @@ impl<S: HttpService> State<S> {
             return Ok(());
         };
         if let Some(conn) = conn_mut(&mut self.conns, slot) {
-            conn.raw.extend_from_slice(&copied);
             if conn.mode == Mode::Dead {
                 return Ok(());
             }
+            if conn.raw.len().saturating_add(n) > conn.high_water {
+                self.fail_conn(slot);
+                return Ok(());
+            }
+            conn.raw.extend_from_slice(&copied);
         }
         self.pump_slot(slot)
     }
@@ -180,6 +225,7 @@ impl<S: HttpService> State<S> {
                     // This send's final CQE ended its DMA; queued bytes
                     // cannot make progress on the failed transport.
                     conn.pending.clear();
+                    conn.outbound = None;
                     conn.inflight_tx = 0;
                     conn.http2 = None;
                     conn.websocket = None;
@@ -193,6 +239,11 @@ impl<S: HttpService> State<S> {
             let advance = n.min(conn.inflight_tx).min(conn.pending.len());
             conn.pending.advance(advance);
             conn.inflight_tx = 0;
+            if super::net::refill(conn).is_err() {
+                conn.outbound = None;
+                self.fail_conn(slot);
+                return Ok(());
+            }
         }
         self.pump_slot(slot)
     }
@@ -343,7 +394,7 @@ impl<S: HttpService> State<S> {
             // SAFETY: `sqe` is exclusive to this callback. `ptr` addresses the
             // socket transmit buffer, which stays allocated until close completion,
             // and `fd` stays open until that close.
-            unsafe { prep_send(sqe, fd, ptr, n, 0) }
+            unsafe { crate::pool::send::prepare(sqe, fd, ptr, n) }
         }) {
             let close_now = conn.sock.complete_op()?;
             if close_now {
@@ -470,4 +521,58 @@ fn stop_read(fd: i32) -> Result<()> {
 #[uarch::cold_sink]
 fn invalid_io(reason: &str) -> Error {
     Error::InvalidState(reason.into())
+}
+
+#[test]
+fn accepted_tcp_nodelay() -> Result<()> {
+    use std::{
+        net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+        os::fd::IntoRawFd,
+    };
+    struct Service;
+    impl HttpService for Service {
+        fn call(
+            &mut self,
+            _: &mut crate::RequestContext,
+            _: crate::Request,
+            _: crate::Responder,
+        ) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    for addr in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        // Exercise AF_INET6 even on hosts without ::1 on the loopback interface.
+        SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 0)),
+    ] {
+        // A default listener prevents inheritance from masking a missing accept option.
+        let listener = TcpListener::bind(addr)?;
+        let local = listener.local_addr()?;
+        let _client = TcpStream::connect(local)?;
+        let fd = listener.into_raw_fd();
+        let mut state = State::new(crate::ServerConfig::default(), Service, fd, local);
+        state.accept_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: State owns the listener and both address outputs for this call.
+        let accepted = unsafe {
+            libc::accept(
+                fd,
+                std::ptr::from_mut(&mut state.accept_addr).cast(),
+                &mut state.accept_len,
+            )
+        };
+        if accepted < 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        state.on_accept(accepted)?;
+        let conn = state
+            .conns
+            .iter()
+            .flatten()
+            .next()
+            .ok_or(Error::ConnectionClosed)?;
+        assert_eq!(conn.sock.fd(), Some(accepted));
+        assert!(crate::socket::tcp_nodelay(accepted)?, "{addr}");
+    }
+    Ok(())
 }

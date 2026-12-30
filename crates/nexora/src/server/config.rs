@@ -10,7 +10,7 @@ use crate::{Result, TlsServerConfig};
 /// Limits, TLS identity, and the proactor subsystem used by [`HttpServer`].
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// Maximum HTTP/1 header block size, in bytes.
+    /// Maximum HTTP/1 header block or decoded HTTP/2 header list size, in bytes.
     pub max_header_list_size: usize,
     /// Maximum request body size, in bytes. Larger bodies become `413`.
     pub max_body_size: usize,

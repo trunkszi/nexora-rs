@@ -186,7 +186,8 @@ impl HostResolver {
     /// Returns an address set from the overrides, an IP literal, or the cache.
     ///
     /// Lookup order is static override, IP literal, cache. An IP literal needs
-    /// no DNS query, so `host` itself is returned with `port` applied.
+    /// no DNS query, so `host` itself is returned with `port` applied. An expired
+    /// family requires a refresh even if the other family is still live.
     ///
     /// # Errors
     /// This operation does not return errors.
@@ -205,6 +206,9 @@ impl HostResolver {
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(vec![SocketAddr::new(ip, port)]);
+        }
+        if self.cache.expired_family(host, port, now).is_some() {
+            return None;
         }
         self.cache.lookup(host, port, now)
     }

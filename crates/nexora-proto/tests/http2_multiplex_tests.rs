@@ -277,9 +277,8 @@ mod integration_tests {
                 received?;
                 assert!(events(&mut server).is_empty());
                 let credits = frames(drain(&mut server))?;
-                for id in [0, stream_id] {
-                    assert!(credits.contains(&Http2Frame::WindowUpdate { stream_id: id, increment: 8 }));
-                }
+                // Eight octets exhaust this stream window but stay below half of the connection window.
+                assert_eq!(credits, [Http2Frame::WindowUpdate { stream_id, increment: 8 }]);
                 inject(&mut server, Http2Frame::Data { stream_id, end_stream: true, data: Bytes::new() })?;
                 assert!(matches!(server.poll_event(), Some(Http2Event::RequestReceived { request, .. }) if request.body.as_slice() == [1, 2, 3]));
             }

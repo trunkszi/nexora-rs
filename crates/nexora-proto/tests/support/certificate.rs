@@ -1,4 +1,5 @@
-//! Independently issued AWS-LC fixtures for trust, identity and EKU checks.
+//! Independently issued AWS-LC fixtures for trust, identity and strength checks.
+#![allow(dead_code)]
 use std::{
     ffi::{CStr, CString},
     ptr::{self, NonNull},
@@ -116,24 +117,84 @@ impl Identity {
         )
     }
     pub fn issue(host: &str, issuer: Option<&Self>, ca: bool, usage: &CStr) -> Result<Self> {
-        let host = CString::new(host).map_err(|_| error())?;
+        Recipe {
+            issuer,
+            ca,
+            usage,
+            ..Recipe::leaf(host)
+        }
+        .issue()
+    }
+    /// Rewrites the `sha1WithRSAEncryption` identifiers to `md5WithRSAEncryption`.
+    /// AWS-LC refuses to create MD5 signatures, so the signature value is stale;
+    /// only a directly pinned certificate reaches policy evaluation with it.
+    pub fn relabel_sha1_as_md5(&mut self) {
+        let sha1 = [
+            0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00,
+        ];
+        for start in 0..self.der.len().saturating_sub(sha1.len()) {
+            if self.der[start..].starts_with(&sha1) {
+                self.der[start + 8] = 0x04;
+            }
+        }
+    }
+}
+
+/// Subject key algorithm of an issued certificate.
+#[derive(Clone, Copy)]
+pub enum KeyKind {
+    P256,
+    Rsa(i32),
+    Dsa(u32),
+}
+/// Digest and padding applied by the issuing key.
+#[derive(Clone, Copy)]
+pub enum Signature {
+    Sha256,
+    Sha1,
+    PssSha1,
+}
+/// Inputs for one certificate; the subject signs itself without an issuer.
+pub struct Recipe<'a> {
+    pub host: &'a str,
+    pub issuer: Option<&'a Identity>,
+    pub ca: bool,
+    pub usage: &'a CStr,
+    pub san: Option<&'a CStr>,
+    pub constraints: Option<&'a CStr>,
+    pub reuse_key: Option<&'a Identity>,
+    pub key: KeyKind,
+    pub signature: Signature,
+}
+impl<'a> Recipe<'a> {
+    pub fn leaf(host: &'a str) -> Self {
+        Self {
+            host,
+            issuer: None,
+            ca: false,
+            usage: c"serverAuth",
+            san: None,
+            constraints: None,
+            reuse_key: None,
+            key: KeyKind::P256,
+            signature: Signature::Sha256,
+        }
+    }
+    pub fn authority(host: &'a str) -> Self {
+        Self {
+            ca: true,
+            ..Self::leaf(host)
+        }
+    }
+    pub fn issue(self) -> Result<Identity> {
+        let host = CString::new(self.host).map_err(|_| error())?;
+        let private = match self.reuse_key {
+            Some(identity) => key(&identity.key)?,
+            None => generate(self.key)?,
+        };
         // SAFETY: every native reference is guarded, all configuration is exclusive,
         // and serialization buffers are sized using the corresponding i2d function.
         unsafe {
-            let ec = ffi::EC_KEY_new_by_curve_name(ffi::NID_X9_62_prime256v1);
-            if ec.is_null() {
-                return Err(error());
-            }
-            let generated = ffi::EC_KEY_generate_key(ec);
-            let private = NonNull::new(ffi::EVP_PKEY_new()).map(Key);
-            let used = private
-                .as_ref()
-                .is_some_and(|p| ffi::EVP_PKEY_set1_EC_KEY(p.0.as_ptr(), ec) == 1);
-            ffi::EC_KEY_free(ec);
-            let private = private.ok_or_else(error)?;
-            if generated != 1 || !used {
-                return Err(error());
-            }
             let cert = X509(NonNull::new(ffi::X509_new()).ok_or_else(error)?);
             let p = cert.0.as_ptr();
             if ffi::X509_set_version(p, 2) != 1
@@ -157,8 +218,8 @@ impl Identity {
             {
                 return Err(error());
             }
-            let authority = issuer.map(|issuer| x509(&issuer.der)).transpose()?;
-            let signing_key = issuer.map(|issuer| key(&issuer.key)).transpose()?;
+            let authority = self.issuer.map(|issuer| x509(&issuer.der)).transpose()?;
+            let signing_key = self.issuer.map(|issuer| key(&issuer.key)).transpose()?;
             let name = authority
                 .as_ref()
                 .map_or(subject, |c| ffi::X509_get_subject_name(c.0.as_ptr()));
@@ -168,7 +229,7 @@ impl Identity {
             extension(
                 &cert,
                 ffi::NID_basic_constraints,
-                if ca {
+                if self.ca {
                     c"critical,CA:TRUE"
                 } else {
                     c"critical,CA:FALSE"
@@ -177,22 +238,30 @@ impl Identity {
             extension(
                 &cert,
                 ffi::NID_key_usage,
-                if ca {
+                if self.ca {
                     c"critical,keyCertSign,cRLSign,digitalSignature"
                 } else {
                     c"critical,digitalSignature"
                 },
             )?;
-            if !ca {
-                extension(&cert, ffi::NID_ext_key_usage, usage)?;
-                let san =
+            if let Some(constraints) = self.constraints {
+                extension(&cert, ffi::NID_name_constraints, constraints)?;
+            }
+            if !self.ca {
+                extension(&cert, ffi::NID_ext_key_usage, self.usage)?;
+                let own =
                     CString::new(format!("DNS:{}", host.to_string_lossy())).map_err(|_| error())?;
-                extension(&cert, ffi::NID_subject_alt_name, &san)?;
+                extension(
+                    &cert,
+                    ffi::NID_subject_alt_name,
+                    self.san.unwrap_or(own.as_c_str()),
+                )?;
             }
-            let signer = signing_key.as_ref().unwrap_or(&private);
-            if ffi::X509_sign(p, signer.0.as_ptr(), ffi::EVP_sha256()) <= 0 {
-                return Err(error());
-            }
+            sign(
+                &cert,
+                signing_key.as_ref().unwrap_or(&private),
+                self.signature,
+            )?;
             let size = ffi::i2d_X509(p, ptr::null_mut());
             let key_size = ffi::i2d_PrivateKey(private.0.as_ptr(), ptr::null_mut());
             if size <= 0 || key_size <= 0 {
@@ -205,7 +274,87 @@ impl Identity {
             {
                 return Err(error());
             }
-            Ok(Self { der, key })
+            Ok(Identity { der, key })
         }
     }
+}
+fn generate(kind: KeyKind) -> Result<Key> {
+    // SAFETY: each algorithm key is released once after EVP_PKEY retains its own
+    // reference; every pointer is checked before it is configured.
+    unsafe {
+        let key = Key(NonNull::new(ffi::EVP_PKEY_new()).ok_or_else(error)?);
+        let ready = match kind {
+            KeyKind::P256 => {
+                let ec = ffi::EC_KEY_new_by_curve_name(ffi::NID_X9_62_prime256v1);
+                let ready = !ec.is_null()
+                    && ffi::EC_KEY_generate_key(ec) == 1
+                    && ffi::EVP_PKEY_set1_EC_KEY(key.0.as_ptr(), ec) == 1;
+                ffi::EC_KEY_free(ec);
+                ready
+            }
+            KeyKind::Rsa(bits) => {
+                let rsa = ffi::RSA_new();
+                let exponent = ffi::BN_new();
+                let ready = !rsa.is_null()
+                    && !exponent.is_null()
+                    && ffi::BN_set_word(exponent, 65_537) == 1
+                    && ffi::RSA_generate_key_ex(rsa, bits, exponent, ptr::null_mut()) == 1
+                    && ffi::EVP_PKEY_set1_RSA(key.0.as_ptr(), rsa) == 1;
+                ffi::BN_free(exponent);
+                ffi::RSA_free(rsa);
+                ready
+            }
+            KeyKind::Dsa(bits) => {
+                let dsa = ffi::DSA_new();
+                let ready = !dsa.is_null()
+                    && ffi::DSA_generate_parameters_ex(
+                        dsa,
+                        bits,
+                        ptr::null(),
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ) == 1
+                    && ffi::DSA_generate_key(dsa) == 1
+                    && ffi::EVP_PKEY_set1_DSA(key.0.as_ptr(), dsa) == 1;
+                ffi::DSA_free(dsa);
+                ready
+            }
+        };
+        if ready { Ok(key) } else { Err(error()) }
+    }
+}
+fn sign(cert: &X509, signer: &Key, signature: Signature) -> Result<()> {
+    // SAFETY: the certificate and key are live and exclusively used; the signing
+    // context is released once, after X509_sign_ctx finishes.
+    let size = unsafe {
+        let (p, signer) = (cert.0.as_ptr(), signer.0.as_ptr());
+        match signature {
+            Signature::Sha256 => ffi::X509_sign(p, signer, ffi::EVP_sha256()),
+            Signature::Sha1 => ffi::X509_sign(p, signer, ffi::EVP_sha1()),
+            Signature::PssSha1 => {
+                let context = ffi::EVP_MD_CTX_new();
+                let mut options = ptr::null_mut();
+                let ready = !context.is_null()
+                    && ffi::EVP_DigestSignInit(
+                        context,
+                        &mut options,
+                        ffi::EVP_sha1(),
+                        ptr::null_mut(),
+                        signer,
+                    ) == 1
+                    && ffi::EVP_PKEY_CTX_set_rsa_padding(options, ffi::RSA_PKCS1_PSS_PADDING) == 1
+                    && ffi::EVP_PKEY_CTX_set_rsa_pss_saltlen(options, -1) == 1;
+                let size = if ready {
+                    ffi::X509_sign_ctx(p, context)
+                } else {
+                    0
+                };
+                ffi::EVP_MD_CTX_free(context);
+                size
+            }
+        }
+    };
+    if size > 0 { Ok(()) } else { Err(error()) }
 }

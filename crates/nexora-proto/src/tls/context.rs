@@ -9,6 +9,7 @@ use aws_lc_sys as ffi;
 use super::{
     Result,
     certificate::{Bio, Certificate, PrivateKey},
+    policy::verify_chain,
 };
 
 #[uarch::cold_sink]
@@ -34,11 +35,26 @@ pub(super) enum Roots {
 struct AlpnPolicy {
     protocols: Vec<Vec<u8>>,
 }
+impl AlpnPolicy {
+    /// Allocates a policy whose address and provenance survive owner moves.
+    fn allocate(protocols: Vec<Vec<u8>>) -> NonNull<Self> {
+        NonNull::from(Box::leak(Box::new(Self { protocols })))
+    }
+    /// # Safety
+    /// `policy` must come from [`Self::allocate`], be released once and have no
+    /// remaining callback registration or borrow.
+    unsafe fn release(policy: NonNull<Self>) {
+        // SAFETY: the caller transfers the sole remaining use of the allocation.
+        drop(unsafe { Box::from_raw(policy.as_ptr()) });
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Context {
     pub(super) raw: NonNull<ffi::SSL_CTX>,
-    alpn: Box<AlpnPolicy>,
+    /// Raw because AWS-LC retains this address: moving a `Box` would assert
+    /// unique access and invalidate the pointer registered with the callback.
+    alpn: NonNull<AlpnPolicy>,
 }
 // SAFETY: contexts are published only after configuration and never mutated again.
 // AWS-LC permits SSL_new concurrently on a shared immutable SSL_CTX.
@@ -47,8 +63,13 @@ unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
 impl Drop for Context {
     fn drop(&mut self) {
-        // SAFETY: this wrapper owns the context reference; SSL retains its own reference.
-        unsafe { ffi::SSL_CTX_free(self.raw.as_ptr()) };
+        // SAFETY: this wrapper owns the context reference and the policy. Sessions
+        // retain this wrapper until after SSL_free, so releasing the context here
+        // ends the last callback registration before its policy is freed.
+        unsafe {
+            ffi::SSL_CTX_free(self.raw.as_ptr());
+            AlpnPolicy::release(self.alpn);
+        }
     }
 }
 impl Context {
@@ -59,7 +80,7 @@ impl Context {
                 .ok_or_else(|| error("allocate TLS context"))?;
             let context = Self {
                 raw,
-                alpn: Box::new(AlpnPolicy { protocols: alpn }),
+                alpn: AlpnPolicy::allocate(alpn),
             };
             let p = raw.as_ptr();
             if ffi::SSL_CTX_set_min_proto_version(p, ffi::TLS1_3_VERSION as u16) != 1
@@ -91,27 +112,48 @@ impl Context {
         // SAFETY: the immutable source store stays live and up_ref creates the
         // reference transferred to the new context, preserving its trust snapshot.
         unsafe {
-            let store = ffi::SSL_CTX_get_cert_store(source.raw.as_ptr());
-            if ffi::X509_STORE_up_ref(store) != 1 {
+            let store = source.cert_store()?;
+            if ffi::X509_STORE_up_ref(store.as_ptr()) != 1 {
                 return Err(error("retain client trust store"));
             }
-            ffi::SSL_CTX_set_cert_store(context.raw.as_ptr(), store);
+            ffi::SSL_CTX_set_cert_store(context.raw.as_ptr(), store.as_ptr());
         }
         context.verify(insecure);
         Ok(context)
     }
+    fn cert_store(&self) -> Result<NonNull<ffi::X509_STORE>> {
+        // SAFETY: the context is live and keeps ownership of the returned store.
+        NonNull::new(unsafe { ffi::SSL_CTX_get_cert_store(self.raw.as_ptr()) })
+            .ok_or_else(|| error("access trust store"))
+    }
+    /// Reports whether a server must negotiate one of its configured protocols.
+    pub(super) fn requires_alpn(&self) -> bool {
+        // SAFETY: the owned policy is live and never mutated after allocation.
+        !unsafe { self.alpn.as_ref() }.protocols.is_empty()
+    }
+    fn require_peer(&mut self, mode: i32) {
+        // SAFETY: the context is exclusively configured before publication and the
+        // verification callback takes no argument.
+        unsafe {
+            ffi::SSL_CTX_set_verify(self.raw.as_ptr(), mode, None);
+            ffi::SSL_CTX_set_cert_verify_callback(
+                self.raw.as_ptr(),
+                Some(verify_chain),
+                ptr::null_mut(),
+            );
+        }
+    }
     fn verify(&mut self, insecure: bool) {
+        if !insecure {
+            return self.require_peer(ffi::SSL_VERIFY_PEER);
+        }
         // SAFETY: the context is exclusively configured before publication.
         unsafe {
-            if insecure {
-                ffi::SSL_CTX_set_custom_verify(
-                    self.raw.as_ptr(),
-                    ffi::SSL_VERIFY_PEER,
-                    Some(accept_certificate),
-                );
-            } else {
-                ffi::SSL_CTX_set_verify(self.raw.as_ptr(), ffi::SSL_VERIFY_PEER, None);
-            }
+            ffi::SSL_CTX_set_custom_verify(
+                self.raw.as_ptr(),
+                ffi::SSL_VERIFY_PEER,
+                Some(accept_certificate),
+            );
         }
     }
 
@@ -119,7 +161,7 @@ impl Context {
         // SAFETY: configuration has exclusive access to this context and its store.
         unsafe {
             let p = self.raw.as_ptr();
-            let store = ffi::SSL_CTX_get_cert_store(p);
+            let store = self.cert_store()?.as_ptr();
             if ffi::X509_STORE_set_flags(store, ffi::X509_V_FLAG_PARTIAL_CHAIN as _) != 1 {
                 return Err(error("set trust anchor policy"));
             }
@@ -184,22 +226,15 @@ impl Context {
     pub(super) fn server(&mut self, roots: Option<&Roots>) -> Result<()> {
         if let Some(roots) = roots {
             self.trust(roots)?;
+            self.require_peer(ffi::SSL_VERIFY_PEER | ffi::SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
         }
-        // SAFETY: Box keeps ALPN callback data stable across moves. Sessions retain
-        // the Context Arc until after SSL_free, so the callback data outlives SSL.
+        // SAFETY: the policy keeps its address and provenance when this owner moves.
+        // Sessions retain the Context Arc until after SSL_free, so it outlives SSL.
         unsafe {
-            let p = self.raw.as_ptr();
-            if roots.is_some() {
-                ffi::SSL_CTX_set_verify(
-                    p,
-                    ffi::SSL_VERIFY_PEER | ffi::SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                    None,
-                );
-            }
             ffi::SSL_CTX_set_alpn_select_cb(
-                p,
+                self.raw.as_ptr(),
                 Some(select_alpn),
-                (&*self.alpn as *const AlpnPolicy).cast_mut().cast(),
+                self.alpn.as_ptr().cast(),
             );
         }
         Ok(())
@@ -218,12 +253,19 @@ unsafe extern "C" fn select_alpn(
     input_len: u32,
     argument: *mut std::ffi::c_void,
 ) -> i32 {
-    // SAFETY: AWS-LC supplies a live offered list and writable output pointers.
-    // Context owns the immutable policy for the lifetime of every associated SSL.
+    if argument.is_null() || out.is_null() || out_len.is_null() {
+        return ffi::SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    // SAFETY: the pointers are non-null here or checked below. AWS-LC supplies a live
+    // offered list and writable outputs, and Context owns the immutable policy for
+    // the lifetime of every associated SSL.
     unsafe {
         let preferences = &(*argument.cast::<AlpnPolicy>()).protocols;
         if preferences.is_empty() {
             return ffi::SSL_TLSEXT_ERR_NOACK;
+        }
+        if input.is_null() || input_len == 0 {
+            return ffi::SSL_TLSEXT_ERR_ALERT_FATAL;
         }
         let offered = std::slice::from_raw_parts(input, input_len as usize);
         for preference in preferences {
@@ -271,4 +313,98 @@ pub(super) fn pem_roots(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         return Err(error("PEM bundle contains no certificates"));
     }
     Ok(roots)
+}
+
+// These cases avoid AWS-LC calls so Miri can check the callback's pointer use.
+#[cfg(test)]
+mod tests {
+    use std::{ffi::c_void, rc::Rc};
+
+    use super::*;
+
+    struct Owner(NonNull<AlpnPolicy>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            // SAFETY: the test finishes every callback before dropping the owner.
+            unsafe { AlpnPolicy::release(self.0) };
+        }
+    }
+    #[inline(never)]
+    fn publish(owner: Owner) -> Rc<Owner> {
+        Rc::new(owner)
+    }
+    fn select(offered: &[u8], argument: *mut c_void) -> (i32, Option<Vec<u8>>) {
+        let (mut out, mut len) = (ptr::null(), 0);
+        // SAFETY: the offered list and outputs are live, and argument is null or
+        // the registered policy.
+        unsafe {
+            let verdict = select_alpn(
+                ptr::null_mut(),
+                &mut out,
+                &mut len,
+                offered.as_ptr(),
+                offered.len() as u32,
+                argument,
+            );
+            let chosen = (!out.is_null())
+                .then(|| std::slice::from_raw_parts(out, usize::from(len)).to_vec());
+            (verdict, chosen)
+        }
+    }
+
+    #[test]
+    fn registered_policy_survives_owner_moves() {
+        let owner = Owner(AlpnPolicy::allocate(vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+        ]));
+        let argument = owner.0.as_ptr().cast();
+        let shared = publish(owner);
+        let retained = Rc::clone(&shared);
+        drop(shared);
+        assert_eq!(
+            select(b"\x08http/1.1\x02h2", argument),
+            (ffi::SSL_TLSEXT_ERR_OK, Some(b"h2".to_vec()))
+        );
+        assert_eq!(
+            select(b"\x08http/1.1", argument),
+            (ffi::SSL_TLSEXT_ERR_OK, Some(b"http/1.1".to_vec()))
+        );
+        for unmatched in [b"\x02h3".as_slice(), b"\x08h2", b""] {
+            assert_eq!(
+                select(unmatched, argument),
+                (ffi::SSL_TLSEXT_ERR_ALERT_FATAL, None)
+            );
+        }
+        drop(retained);
+    }
+
+    #[test]
+    fn null_callback_arguments_are_fatal() {
+        let owner = Owner(AlpnPolicy::allocate(vec![b"h2".to_vec()]));
+        let policy: *mut c_void = owner.0.as_ptr().cast();
+        let offered = b"\x02h2";
+        let (mut chosen, mut chosen_len) = (ptr::null(), 0);
+        let (out, out_len): (*mut *const u8, *mut u8) = (&mut chosen, &mut chosen_len);
+        for (out, out_len, input, argument) in [
+            (ptr::null_mut(), out_len, offered.as_ptr(), policy),
+            (out, ptr::null_mut(), offered.as_ptr(), policy),
+            (out, out_len, ptr::null(), policy),
+            (out, out_len, offered.as_ptr(), ptr::null_mut()),
+        ] {
+            // SAFETY: every non-null pointer is live and valid for its use.
+            let verdict = unsafe { select_alpn(ptr::null_mut(), out, out_len, input, 3, argument) };
+            assert_eq!(verdict, ffi::SSL_TLSEXT_ERR_ALERT_FATAL);
+        }
+        assert!(chosen.is_null());
+    }
+
+    #[test]
+    fn empty_policy_declines_without_reading_the_offer() {
+        let owner = Owner(AlpnPolicy::allocate(Vec::new()));
+        assert_eq!(
+            select(b"", owner.0.as_ptr().cast()),
+            (ffi::SSL_TLSEXT_ERR_NOACK, None)
+        );
+    }
 }

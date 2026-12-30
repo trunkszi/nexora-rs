@@ -2,7 +2,7 @@
 
 use uarch::prelude::*;
 
-use crate::error::{ProtoError, Result};
+use crate::error::Result;
 
 /// A header name and its unmodified field value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,34 +215,33 @@ impl Headers {
         })
     }
 
-    /// Parses a consistent decimal length across all field lines and comma lists.
+    /// Parses one decimal length, accepting identical repeated field lines.
     ///
     /// # Errors
-    /// Returns an invalid-header error for empty, nondecimal, overflowing or
-    /// conflicting values. Only HTTP optional whitespace surrounds each value.
+    /// Returns an invalid-header error for empty, nondecimal, overflowing,
+    /// comma-separated or conflicting values. Only HTTP optional whitespace
+    /// surrounds the value.
     pub fn content_length(&self) -> Result<Option<usize>> {
         let mut length = None;
         for field in &self.fields {
             if !field.name.eq_ignore_ascii_case("content-length") {
                 continue;
             }
-            for part in field.value.split(',') {
-                let part = part.trim_matches([' ', '\t']);
-                if part.is_empty()
-                    || !crate::scan::all_bytes(part.as_bytes(), |byte| byte.is_ascii_digit())
-                {
-                    return Err(crate::error::invalid_header("invalid content-length"));
-                }
-                let parsed = part.parse::<usize>().map_err(|_| {
-                    crate::error::invalid_header("content-length exceeds addressable size")
-                })?;
-                if length.is_some_and(|previous| previous != parsed) {
-                    return Err(ProtoError::InvalidHeader(
-                        "conflicting content-length values".into(),
-                    ));
-                }
-                length = Some(parsed);
+            let value = field.value.trim_matches([' ', '\t']);
+            if value.is_empty()
+                || !crate::scan::all_bytes(value.as_bytes(), |byte| byte.is_ascii_digit())
+            {
+                return Err(crate::error::invalid_header("invalid content-length"));
             }
+            let parsed = value.parse::<usize>().map_err(|_| {
+                crate::error::invalid_header("content-length exceeds addressable size")
+            })?;
+            if length.is_some_and(|previous| previous != parsed) {
+                return Err(crate::error::invalid_header(
+                    "conflicting content-length values",
+                ));
+            }
+            length = Some(parsed);
         }
         Ok(length)
     }

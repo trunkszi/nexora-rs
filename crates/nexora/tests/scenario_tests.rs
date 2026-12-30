@@ -719,10 +719,7 @@ fn sc_connection_error_writes_goaway() -> TestResult {
     let finished = drive_until(
         &mut ring,
         |ring| {
-            match server.drive(ring) {
-                Ok(_) | Err(nexora::Error::Proto(_)) => {}
-                Err(error) => return Err(error),
-            }
+            server.drive(ring)?;
             poller.drive_with(ring, &mut server)?;
             let mut tmp = [0u8; 2048];
             match peer.read(&mut tmp) {
