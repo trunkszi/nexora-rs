@@ -51,7 +51,7 @@ def test_workspace():
         packages = tomllib.loads((directory / "Cargo.lock").read_text())["package"]
         assert {p["source"].split("#")[1] for p in packages if p.get("source", "").startswith("git+")} == {
             "04d0a257b87deb8654bba39cbf15a5c666496f33", "41ccfcb815de3804b9ab80940f6b47444cc16aca",
-            "68cf8b431c2cca2a3be2ae2092fdd25344978644"}
+            "f714d63ef02164abe7e799781c3bb835937f7bf3"}
 
 
 def test_hygiene():
