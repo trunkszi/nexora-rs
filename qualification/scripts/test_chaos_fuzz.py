@@ -16,7 +16,7 @@ SPECS = ledger.check_specs()
 CHAOS, FUZZ = chaos_suite.SUITE, fuzz_suite.SUITE
 CLEAN = {"fd_delta": 0, "active_timers": 0, "uaf": 0, "quarantined_blocks": 64}
 PINS = {
-    "uarch-rs": "68cf8b431c2cca2a3be2ae2092fdd25344978644",
+    "uarch-rs": "f714d63ef02164abe7e799781c3bb835937f7bf3",
     "liburing-rs": "41ccfcb815de3804b9ab80940f6b47444cc16aca",
     "cares-rs": "04d0a257b87deb8654bba39cbf15a5c666496f33",
 }
